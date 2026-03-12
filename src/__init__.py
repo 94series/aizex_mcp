@@ -1,0 +1,1 @@
+"""Aizex MCP package."""

@@ -1,0 +1,97 @@
+# Aizex CSS selectors configuration
+# Primary selectors are tried first; if not found, fallback selectors are used.
+
+input_box:
+  primary: '#prompt-textarea'
+  fallback: 'div.ProseMirror[contenteditable="true"]'
+
+send_button:
+  primary: '#composer-submit-button'
+  fallback: 'button[data-testid="composer-submit-button"]'
+
+stop_button:
+  primary: 'button:has-text("停止")'
+  fallback: 'button[aria-label="停止"]'
+
+new_chat_button:
+  primary: 'a:has-text("创建新聊天")'
+  fallback: 'a.__menu-item:has-text("创建新聊天")'
+
+last_response:
+  primary: '[data-message-author-role="assistant"]'
+  fallback: '[data-message-author-role="assistant"] .markdown'
+
+streaming_indicator:
+  primary: '.result-streaming'
+  fallback: '.typing-indicator'
+
+model_selector:
+  primary: '[data-testid="model-switcher-dropdown-button"]'
+  fallback: 'button[aria-label*="模型选择器"]'
+
+model_menu:
+  primary: '[role="listbox"]'
+  fallback: '[data-radix-popper-content-wrapper]'
+
+model_option_items:
+  primary: '[role="menuitem"]'
+  fallback: '[role="option"]'
+
+model_option_pattern:
+  primary: '[role="menuitem"]:has-text("{model_name}")'
+  fallback: '[role="option"]:has-text("{model_name}")'
+
+login_username:
+  primary: 'input[name="username"]'
+  fallback: 'input[type="text"]'
+
+login_password:
+  primary: 'input[type="password"]'
+  fallback: 'input[name="password"]'
+
+login_submit:
+  primary: 'button[type="submit"]'
+  fallback: 'button:has-text("登录")'
+
+login_success_marker:
+  primary: '#prompt-textarea'
+  fallback: '[data-testid="model-switcher-dropdown-button"]'
+
+login_error:
+  primary: ':has-text("账号或密码错误")'
+  fallback: '.el-message--error'
+
+# Additional selectors for robustness
+chat_messages_container:
+  primary: '[data-testid="conversation"]'
+  fallback: '.flex.flex-col.items-center'
+
+message_bubble:
+  primary: '[data-message-author-role]'
+  fallback: '.markdown'
+
+regenerate_button:
+  primary: 'button:has-text("重新生成")'
+  fallback: 'button[aria-label*="重新生成"]'
+
+continue_button:
+  primary: 'button:has-text("继续")'
+  fallback: 'button[aria-label*="继续"]'
+
+sidebar_toggle:
+  primary: 'button[data-testid="sidebar-toggle"]'
+  fallback: 'button[aria-label*="侧边栏"]'
+
+user_message_indicator:
+  primary: '[data-message-author-role="user"]'
+  fallback: '.bg-gray-100'
+
+
+# Conversation list selectors
+conversation_items:
+  primary: 'nav a[href*="/c/"]'
+  fallback: 'a.__menu-item[href*="/c/"]'
+
+conversation_item_pattern:
+  primary: 'nav a[href*="/c/"]:has-text("{title}")'
+  fallback: 'a.__menu-item[href*="/c/"]:has-text("{title}")'

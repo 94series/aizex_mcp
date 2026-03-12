@@ -1,0 +1,198 @@
+"""Pydantic schemas for MCP server responses.
+
+This module defines the unified response structures for all MCP tools.
+"""
+
+from typing import Optional, List, Dict, Any, Literal
+from pydantic import BaseModel, Field
+
+from src.browser.state import AizexStatus
+
+
+class ToolBase(BaseModel):
+    """Base class for all tool responses."""
+    ok: bool = Field(description="Whether the operation succeeded")
+    state: Literal["READY", "BUSY", "LOGIN_REQUIRED", "ERROR"] = Field(
+        description="Current service state"
+    )
+    error: Optional[str] = Field(
+        default=None,
+        description="Error message if operation failed"
+    )
+
+
+class HealthResult(ToolBase):
+    """Health check result."""
+    page_url: Optional[str] = Field(
+        default=None,
+        description="Current page URL if available"
+    )
+    uptime_sec: Optional[float] = Field(
+        default=None,
+        description="Service uptime in seconds"
+    )
+    snapshot: Optional[Dict[str, Any]] = Field(
+        default=None,
+        description="Current runtime snapshot"
+    )
+
+
+class ActionResult(ToolBase):
+    """Result of an action that doesn't return specific data."""
+    message: str = Field(description="Human-readable result message")
+    details: Optional[Dict[str, Any]] = Field(
+        default=None,
+        description="Additional details about the action"
+    )
+
+
+class ModelInfo(BaseModel):
+    """Information about a model."""
+    name: str = Field(description="Model identifier")
+    display_name: str = Field(description="Human-readable model name")
+    is_current: bool = Field(
+        default=False,
+        description="Whether this model is currently selected"
+    )
+
+
+class ModelListResult(ToolBase):
+    """Result of list_models action."""
+    models: List[ModelInfo] = Field(
+        default_factory=list,
+        description="List of available models"
+    )
+    current_model: Optional[str] = Field(
+        default=None,
+        description="Name of currently selected model"
+    )
+    message: str = Field(
+        default="",
+        description="Human-readable result message"
+    )
+
+
+class GeneratingResult(ToolBase):
+    """Result of is_generating action."""
+    is_generating: bool = Field(
+        description="Whether generation is in progress"
+    )
+    signal_type: str = Field(
+        description="Type of signal detected: 'stop_button', 'streaming_indicator', 'text_fallback', 'none'"
+    )
+    partial_text: Optional[str] = Field(
+        default=None,
+        description="Partial response text if generation is in progress"
+    )
+    message: str = Field(
+        default="",
+        description="Human-readable result message"
+    )
+
+
+class ResponseResult(ToolBase):
+    """Result of get_last_response action."""
+    text: str = Field(
+        default="",
+        description="The response text"
+    )
+    is_partial: bool = Field(
+        default=False,
+        description="Whether this is a partial response"
+    )
+    message: str = Field(
+        default="",
+        description="Human-readable result message"
+    )
+
+
+class WaitAndGetResult(ResponseResult):
+    """Result of wait_and_get action."""
+    wait_time_sec: Optional[float] = Field(
+        default=None,
+        description="Time spent waiting for generation"
+    )
+    timeout_reached: bool = Field(
+        default=False,
+        description="Whether the wait timed out"
+    )
+
+
+class ConversationInfo(BaseModel):
+    """Information about a conversation."""
+    title: str = Field(description="Conversation title")
+    conversation_id: str = Field(description="Conversation UUID")
+    href: str = Field(description="Conversation URL path")
+    is_current: bool = Field(
+        default=False,
+        description="Whether this is the currently active conversation"
+    )
+
+
+class ConversationListResult(ToolBase):
+    """Result of list_conversations action."""
+    conversations: List[ConversationInfo] = Field(
+        default_factory=list,
+        description="List of conversations"
+    )
+    current_conversation_id: Optional[str] = Field(
+        default=None,
+        description="ID of current conversation"
+    )
+    message: str = Field(
+        default="",
+        description="Human-readable result message"
+    )
+
+
+# Input schemas for tool parameters
+class SendMessageInput(BaseModel):
+    """Input for send_message tool."""
+    text: str = Field(description="Message text to send")
+
+
+class SelectModelInput(BaseModel):
+    """Input for select_model tool."""
+    model_name: str = Field(description="Name of model to select")
+
+
+class IsGeneratingInput(BaseModel):
+    """Input for is_generating tool."""
+    use_text_fallback: bool = Field(
+        default=False,
+        description="Whether to use text change detection as fallback"
+    )
+
+
+class WaitAndGetInput(BaseModel):
+    """Input for wait_and_get tool."""
+    timeout_sec: int = Field(
+        default=900,
+        ge=1,
+        le=3600,
+        description="Maximum time to wait in seconds (1-3600)"
+    )
+
+
+class SelectConversationInput(BaseModel):
+    """Input for select_conversation tool."""
+    conversation_id: str = Field(
+        default="",
+        description="UUID of the conversation to switch to"
+    )
+    title: str = Field(
+        default="",
+        description="Title substring to search for (used if conversation_id is empty)"
+    )
+
+
+class RecoverSessionResult(ToolBase):
+    """Result of session recovery via pool re-entry."""
+    new_url: Optional[str] = Field(
+        default=None,
+        description="New chat URL after pool recovery"
+    )
+    cookies: Optional[List[Dict[str, Any]]] = Field(
+        default=None,
+        description="Cookies obtained from the new session"
+    )

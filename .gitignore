@@ -1,0 +1,38 @@
+# Python
+__pycache__/
+*.pyc
+*.pyo
+*.egg-info/
+dist/
+build/
+.pytest_cache/
+
+# 环境和密钥
+.env
+/tmp/
+
+# 浏览器数据（不要上传）
+/srv/aizex/
+/tmp/aizex-profile/
+/tmp/aizex-recovery-profile/
+
+# 运行时文件
+*.log
+*.pid
+nohup.out
+
+# IDE
+.vscode/
+.idea/
+
+# 调试产物
+*.png
+*.html
+artifacts/
+
+# 探索脚本和临时指令文件（下一步会删除）
+explore_*.py
+test_recovery_tool.py
+clinerules
+roo_instruction_*.md
+repomix-output.xml
