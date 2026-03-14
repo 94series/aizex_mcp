@@ -39,6 +39,7 @@ from src.browser.actions import (
 )
 from src.mcp_server.schemas import HealthResult
 from src.browser.recovery import SessionRecovery, RecoveryResult
+from src.browser.page_sentinel import PageSentinel, PageDiagnosis
 
 
 class AizexService:
@@ -89,6 +90,9 @@ class AizexService:
         self._last_recovery_time: Optional[float] = None
         self._recovery_lock = asyncio.Lock()
         self._session_valid: bool = True
+        
+        # Page sentinel for error detection
+        self._sentinel = PageSentinel(settings)
     
     async def startup(self) -> None:
         """Start the service.
@@ -256,10 +260,54 @@ class AizexService:
                 # Ensure we have a ready page
                 page = await self.ensure_ready_page()
                 
+                # ★ 新增：操作前检查
+                try:
+                    diagnosis = await self._sentinel.pre_check(page)
+                    if not diagnosis.healthy:
+                        if diagnosis.needs_navigation:
+                            # 尝试自动恢复：重新导航到聊天页
+                            logger.warning(f"Pre-check failed, attempting navigation recovery: {diagnosis.issues}")
+                            try:
+                                await page.goto(self.settings.chat_url, wait_until='domcontentloaded', timeout=30000)
+                                await asyncio.sleep(3)
+                                # 重新检查
+                                diagnosis2 = await self._sentinel.pre_check(page)
+                                if not diagnosis2.healthy:
+                                    raise AizexError(
+                                        f"Page unhealthy after navigation: {diagnosis2.issues}",
+                                        details=diagnosis2.error_code,
+                                    )
+                            except Exception as nav_error:
+                                raise AizexError(
+                                    f"Navigation recovery failed: {nav_error}",
+                                    details=diagnosis.error_code,
+                                )
+                        elif diagnosis.needs_recovery:
+                            # 不可自动恢复，直接抛出
+                            raise AizexError(
+                                f"Page requires manual recovery: {diagnosis.issues}",
+                                details=diagnosis.error_code,
+                            )
+                except Exception as sentinel_error:
+                    # sentinel 的任何异常都不能阻塞主流程
+                    logger.warning(f"PageSentinel pre_check failed, continuing anyway: {sentinel_error}")
+                    # 出错时当作 healthy 继续
+                
                 # Transition to BUSY state for the action
                 self.state.transition_to(AizexStatus.BUSY, f"Running {action_name}")
                 
                 yield page
+                
+                # ★ 新增：操作后检查
+                try:
+                    post_diag = await self._sentinel.post_check(page, action_name)
+                    if not post_diag.healthy:
+                        logger.warning(f"Post-check warning after {action_name}: {post_diag.issues}")
+                        # 不抛异常，只记录。具体处理由各 action 的返回值负责。
+                except Exception as sentinel_error:
+                    # sentinel 的任何异常都不能阻塞主流程
+                    logger.warning(f"PageSentinel post_check failed: {sentinel_error}")
+                    # 出错时忽略，继续正常流程
                 
                 # If we get here without exception, transition back to READY
                 self.state.transition_to(AizexStatus.READY)
@@ -462,7 +510,17 @@ class AizexService:
         """
         if not text:
             return False
-        return "您的账号在其他地方登录，请从号池重进" in text
+        
+        # 检查多个登录态异常关键词
+        kicked_keywords = [
+            "其他地方登录",
+            "号池重进",
+            "登录态异常",
+            "重新登录",
+            "session expired"
+        ]
+        
+        return any(keyword in text for keyword in kicked_keywords)
     
     async def recover_session(self, timeout_sec: int = 120) -> RecoveryResult:
         """Perform session recovery via pool re-entry.

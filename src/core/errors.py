@@ -1,6 +1,34 @@
 """Exception classes for Aizex MCP."""
 
+from enum import Enum
 from typing import Optional
+
+
+class ErrorCode(str, Enum):
+    """标准化的错误代码。"""
+    # 可自动恢复
+    ATTACHMENT_LIMIT = "ATTACHMENT_LIMIT"       # 附件达上限，需新建对话
+    SEND_COOLDOWN = "SEND_COOLDOWN"             # 发送冷却中
+    PAGE_NAVIGATION_LOST = "PAGE_NAVIGATION_LOST"  # 页面跳转了
+    
+    # 需要人工干预
+    SESSION_KICKED = "SESSION_KICKED"           # 号池被踢
+    CLOUDFLARE_BLOCKED = "CLOUDFLARE_BLOCKED"   # CF 验证
+    LOGIN_REQUIRED = "LOGIN_REQUIRED"           # 需要登录
+    
+    # 操作失败（不应重试）
+    SELECTOR_NOT_FOUND = "SELECTOR_NOT_FOUND"   # 选择器失败
+    FILE_NOT_FOUND = "FILE_NOT_FOUND"           # 文件不存在
+    GENERATION_ERROR = "GENERATION_ERROR"       # AI 回复出错
+    TIMEOUT = "TIMEOUT"                         # 超时
+    UNKNOWN = "UNKNOWN"                         # 未知错误
+
+
+class ErrorSeverity(str, Enum):
+    LOW = "low"           # 可忽略，信息性的
+    MEDIUM = "medium"     # 操作失败，但系统正常
+    HIGH = "high"         # 系统可能不正常
+    CRITICAL = "critical" # 系统不可用
 
 
 class AizexError(Exception):

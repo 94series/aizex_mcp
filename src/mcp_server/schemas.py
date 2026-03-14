@@ -19,6 +19,20 @@ class ToolBase(BaseModel):
         default=None,
         description="Error message if operation failed"
     )
+    
+    # 新增：结构化错误信息
+    error_code: Optional[str] = Field(
+        default=None,
+        description="机器可读的错误代码，如 ATTACHMENT_LIMIT, SESSION_KICKED"
+    )
+    recoverable: Optional[bool] = Field(
+        default=None,
+        description="此错误是否可以自动恢复。true=可重试，false=需人工干预，null=无错误"
+    )
+    suggested_action: Optional[str] = Field(
+        default=None,
+        description="建议的恢复操作，如 'call aizex_new_chat then retry'"
+    )
 
 
 class HealthResult(ToolBase):

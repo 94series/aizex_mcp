@@ -453,10 +453,11 @@ class BrowserActions:
         """Send a message to the chat.
         
         Handles ProseMirror editor by:
-        1. Clicking the input box
-        2. Clearing with Control+A + Backspace
-        3. Typing text with proper line breaks
-        4. Clicking the send button
+        1. Checking if AI is still generating
+        2. Clicking the input box
+        3. Clearing with Control+A + Backspace
+        4. Typing text with proper line breaks
+        5. Clicking the send button
         
         Args:
             text: Message text to send.
@@ -466,6 +467,15 @@ class BrowserActions:
         """
         try:
             page = await self._get_page()
+            
+            # 前置检查：检查是否正在生成
+            is_generating, signal_type = await self._has_immediate_generation_signal(page)
+            if is_generating:
+                return ActionResult(
+                    success=False,
+                    message="Cannot send: AI is still generating. Wait for generation to complete or call aizex_wait_and_get first.",
+                    details={"error_type": "GENERATION_IN_PROGRESS", "signal_type": signal_type},
+                )
             
             # Click input box to focus
             try:

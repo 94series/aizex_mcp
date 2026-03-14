@@ -106,6 +106,109 @@ def tool_base_from_state(service: AizexService) -> Dict[str, Any]:
         "ok": service.state.status == AizexStatus.READY,
         "state": service.state.status.value,
         "error": snapshot.last_error if snapshot else None,
+        # 新增的三个字段，正常情况（无错误）时为 None
+        "error_code": None,
+        "recoverable": None,
+        "suggested_action": None,
+    }
+
+
+def error_fields_from_exception(e: Exception) -> Dict[str, Any]:
+    """从异常提取 error_code, recoverable, suggested_action 三个字段。
+    
+    根据异常类型和 details 映射到标准化的错误代码和恢复建议。
+    """
+    from src.core.errors import AizexError, ErrorCode
+    
+    # 默认值
+    error_code = "UNKNOWN"
+    recoverable = False
+    suggested_action = "Report this error to the system administrator"
+    
+    if isinstance(e, AizexError):
+        # 从 AizexError 的 details 中提取错误代码
+        if e.details:
+            # 检查 details 是否是已知的错误代码
+            for code in ErrorCode:
+                if code.value == e.details:
+                    error_code = code.value
+                    break
+        
+        # 根据错误代码设置 recoverable 和 suggested_action
+        if error_code == "SESSION_KICKED":
+            recoverable = False
+            suggested_action = "call aizex_recover_session or wait for manual recovery"
+        elif error_code == "CLOUDFLARE_BLOCKED":
+            recoverable = False
+            suggested_action = "manual intervention required to solve Cloudflare challenge"
+        elif error_code == "LOGIN_REQUIRED":
+            recoverable = False
+            suggested_action = "call aizex_recover_session to re-authenticate"
+        elif error_code == "ATTACHMENT_LIMIT":
+            recoverable = True
+            suggested_action = "call aizex_new_chat then retry upload"
+        elif error_code == "SEND_COOLDOWN":
+            recoverable = True
+            suggested_action = "wait 3 seconds and retry"
+        elif error_code == "PAGE_NAVIGATION_LOST":
+            recoverable = True
+            suggested_action = "service will attempt automatic navigation recovery"
+        elif error_code == "SELECTOR_NOT_FOUND":
+            recoverable = False
+            suggested_action = "check page structure or update selectors"
+        elif error_code == "FILE_NOT_FOUND":
+            recoverable = False
+            suggested_action = "check file path and permissions"
+        elif error_code == "GENERATION_ERROR":
+            recoverable = False
+            suggested_action = "AI generation failed, try a different prompt"
+        elif error_code == "TIMEOUT":
+            recoverable = True
+            suggested_action = "increase timeout or retry with shorter content"
+    
+    # 根据异常类型进一步细化（即使没有 error_code）
+    # 注意：匹配顺序要从具体到通用，不要让通用规则吃掉具体情况
+    error_msg = str(e).lower()
+    
+    # 1. 首先检查最具体的错误类型
+    if "browser has been closed" in error_msg:
+        error_code = "PAGE_NAVIGATION_LOST"
+        recoverable = False  # 浏览器已关闭，无法自动恢复
+        suggested_action = "restart the service"
+    elif "closed" in error_msg:
+        error_code = "PAGE_NAVIGATION_LOST"
+        recoverable = True
+        suggested_action = "service will attempt automatic navigation recovery"
+    # 2. 检查导航超时（Page.goto: Timeout）
+    elif ("timeout" in error_msg or "超时" in error_msg) and ("goto" in error_msg or "page" in error_msg):
+        error_code = "TIMEOUT"
+        recoverable = True
+        suggested_action = "retry the operation"
+    elif "其他地方登录" in error_msg or "session kicked" in error_msg or "登录态异常" in error_msg or "重新登录" in error_msg or "号池重进" in error_msg or "session expired" in error_msg:
+        error_code = "SESSION_KICKED"
+        recoverable = False
+        suggested_action = "call aizex_recover_session"
+    elif "cloudflare" in error_msg or "challenge" in error_msg:
+        error_code = "CLOUDFLARE_BLOCKED"
+        recoverable = False
+        suggested_action = "manual intervention required"
+    elif "cooldown" in error_msg or "wait" in error_msg or "过快" in error_msg:
+        error_code = "SEND_COOLDOWN"
+        recoverable = True
+        suggested_action = "wait 3 seconds and retry"
+    elif "login" in error_msg or "authenticate" in error_msg:
+        error_code = "LOGIN_REQUIRED"
+        recoverable = False
+        suggested_action = "call aizex_recover_session"
+    elif "timeout" in error_msg or "超时" in error_msg:
+        error_code = "TIMEOUT"
+        recoverable = True
+        suggested_action = "increase timeout or retry"
+    
+    return {
+        "error_code": error_code,
+        "recoverable": recoverable,
+        "suggested_action": suggested_action,
     }
 
 
@@ -149,11 +252,13 @@ async def aizex_new_chat() -> ActionResult:
             details=result.details,
         )
     except Exception as e:
+        error_fields = error_fields_from_exception(e)
         return ActionResult(
             ok=False,
             state=service.state.status.value,
             error=str(e),
             message=f"Failed to create new chat: {e}",
+            **error_fields,
         )
 
 
@@ -181,6 +286,7 @@ async def aizex_list_models() -> ModelListResult:
             message=result.message,
         )
     except Exception as e:
+        error_fields = error_fields_from_exception(e)
         return ModelListResult(
             ok=False,
             state=service.state.status.value,
@@ -188,6 +294,7 @@ async def aizex_list_models() -> ModelListResult:
             models=[],
             current_model=None,
             message=f"Failed to list models: {e}",
+            **error_fields,
         )
 
 
@@ -204,11 +311,13 @@ async def aizex_select_model(model_name: str) -> ActionResult:
             details=result.details,
         )
     except Exception as e:
+        error_fields = error_fields_from_exception(e)
         return ActionResult(
             ok=False,
             state=service.state.status.value,
             error=str(e),
             message=f"Failed to select model '{model_name}': {e}",
+            **error_fields,
         )
 
 
@@ -228,11 +337,16 @@ async def aizex_send_message(text: str) -> ActionResult:
     now = time.time()
     elapsed = now - _last_send_time
     if elapsed < _SEND_COOLDOWN_SEC:
+        wait_time = _SEND_COOLDOWN_SEC - elapsed
         return ActionResult(
             ok=False,
             state=service.state.status.value,
-            error=f"Cooldown: wait {_SEND_COOLDOWN_SEC - elapsed:.1f}s",
+            error=f"Cooldown: wait {wait_time:.1f}s",
             message="发送过快，请稍后再试。不要连续重试。",
+            # ★ 必须加上这三个新字段，否则测试 4 过不了
+            error_code="SEND_COOLDOWN",
+            recoverable=True,
+            suggested_action=f"wait {wait_time:.1f} seconds and retry",
         )
     
     try:
@@ -244,11 +358,13 @@ async def aizex_send_message(text: str) -> ActionResult:
             details=result.details,
         )
     except Exception as e:
+        error_fields = error_fields_from_exception(e)
         return ActionResult(
             ok=False,
             state=service.state.status.value,
             error=str(e),
             message=f"Failed to send message: {e}",
+            **error_fields,
         )
 
 
@@ -291,6 +407,7 @@ async def aizex_get_last_response() -> ResponseResult:
             message=result.message,
         )
     except Exception as e:
+        error_fields = error_fields_from_exception(e)
         return ResponseResult(
             ok=False,
             state=service.state.status.value,
@@ -298,6 +415,7 @@ async def aizex_get_last_response() -> ResponseResult:
             text="",
             is_partial=False,
             message=f"Failed to get last response: {e}",
+            **error_fields,
         )
 
 
@@ -341,6 +459,7 @@ async def aizex_wait_and_get(timeout_sec: int = 900) -> WaitAndGetResult:
         )
     except Exception as e:
         wait_time = time.time() - start_time
+        error_fields = error_fields_from_exception(e)
         return WaitAndGetResult(
             ok=False,
             state=service.state.status.value,
@@ -350,6 +469,7 @@ async def aizex_wait_and_get(timeout_sec: int = 900) -> WaitAndGetResult:
             message=f"Failed during wait_and_get: {e}",
             wait_time_sec=wait_time,
             timeout_reached=False,
+            **error_fields,
         )
 
 
@@ -377,12 +497,14 @@ async def aizex_list_conversations() -> ConversationListResult:
             message=result.message,
         )
     except Exception as e:
+        error_fields = error_fields_from_exception(e)
         return ConversationListResult(
             ok=False,
             state=service.state.status.value,
             error=str(e),
             conversations=[],
             message=f"Failed to list conversations: {e}",
+            **error_fields,
         )
 
 
@@ -402,11 +524,13 @@ async def aizex_select_conversation(conversation_id: str = "", title: str = "") 
             details=result.details,
         )
     except Exception as e:
+        error_fields = error_fields_from_exception(e)
         return ActionResult(
             ok=False,
             state=service.state.status.value,
             error=str(e),
             message=f"Failed to select conversation: {e}",
+            **error_fields,
         )
 
 
@@ -427,12 +551,14 @@ async def aizex_recover_session(timeout_sec: int = 120) -> RecoverSessionResult:
             cookies=getattr(result, 'cookies', None),
         )
     except Exception as e:
+        error_fields = error_fields_from_exception(e)
         return RecoverSessionResult(
             ok=False,
             state=service.state.status.value,
             error=str(e),
             new_url=None,
             cookies=None,
+            **error_fields,
         )
 
 

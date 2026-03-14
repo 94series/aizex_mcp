@@ -10,8 +10,8 @@ send_button:
   fallback: 'button[data-testid="composer-submit-button"]'
 
 stop_button:
-  primary: 'button:has-text("停止")'
-  fallback: 'button[aria-label="停止"]'
+  primary: 'button[data-testid="stop-button"]'
+  fallback: 'button[aria-label*="停止"]'
 
 new_chat_button:
   primary: 'a:has-text("创建新聊天")'
