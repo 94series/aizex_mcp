@@ -36,6 +36,10 @@ from src.browser.actions import (
     GeneratingResult,
     ResponseResult,
     ConversationListResult,
+    UploadResult,
+    CheckDownloadsResult,
+    DownloadActionResult,
+    DownloadLinkInfo,
 )
 from src.mcp_server.schemas import HealthResult
 from src.browser.recovery import SessionRecovery, RecoveryResult
@@ -500,6 +504,12 @@ class AizexService:
                 conversation_id=conversation_id, title=title
             )
     
+    async def upload_file(self, file_path: str) -> UploadResult:
+        """上传文件，带锁。"""
+        from src.browser.actions import UploadResult
+        async with self.run_locked("upload_file") as page:
+            return await self.actions.upload_file(file_path)
+    
     # Session recovery methods
     
     def _is_kicked_response(self, text: str) -> bool:
@@ -580,3 +590,18 @@ class AizexService:
             logger.warning("Session kicked detected in response text")
             return True
         return False
+
+    async def check_downloads(self) -> CheckDownloadsResult:
+        """检查当前页面是否有可下载的文件。"""
+        async with self.run_locked("check_downloads") as page:
+            return await self.actions.check_downloads()
+
+    async def download_file(self, index: int) -> DownloadActionResult:
+        """下载指定索引的文件。"""
+        async with self.run_locked("download_file") as page:
+            return await self.actions.click_download(index)
+
+    async def download_all(self) -> DownloadActionResult:
+        """下载所有检测到的文件。"""
+        async with self.run_locked("download_all") as page:
+            return await self.actions.download_all()

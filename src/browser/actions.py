@@ -85,6 +85,40 @@ class ConversationListResult:
     message: str = ""
 
 
+@dataclass
+class UploadResult:
+    """Result of file upload action."""
+    success: bool
+    message: str
+    file_name: str = ""
+    details: Optional[Dict[str, Any]] = None
+
+
+@dataclass
+class DownloadLinkInfo:
+    """一个可下载文件的信息。"""
+    index: int
+    text: str
+    href: str
+    file_path: str
+    source: str  # "reply" | "sniff_panel"
+
+
+@dataclass
+class CheckDownloadsResult:
+    success: bool
+    downloads: List[DownloadLinkInfo]
+    message: str
+
+
+@dataclass
+class DownloadActionResult:
+    success: bool
+    message: str
+    downloaded_count: int = 0
+    details: Optional[Dict[str, Any]] = None
+
+
 class BrowserActions:
     """Implements the 6 atomic actions for interacting with Aizex.
     
@@ -802,3 +836,336 @@ class BrowserActions:
                 message=f"Failed to select conversation: {e}",
                 details={"error": str(e)},
             )
+
+    async def upload_file(self, file_path: str) -> UploadResult:
+        """上传文件到当前对话的输入框。"""
+        import os
+        
+        # 1. 验证文件存在
+        if not os.path.isfile(file_path):
+            return UploadResult(
+                success=False,
+                message=f"File not found: {file_path}",
+                file_name=os.path.basename(file_path),
+            )
+        
+        page = await self._get_page()
+        file_name = os.path.basename(file_path)
+        
+        try:
+            # 2. 检查是否正在生成（不要在生成中上传）
+            is_gen, signal = await self._has_immediate_generation_signal(page)
+            if is_gen:
+                return UploadResult(
+                    success=False,
+                    message="Cannot upload: AI is still generating.",
+                    file_name=file_name,
+                    details={"error_type": "GENERATION_IN_PROGRESS"},
+                )
+            
+            # 3. 找 file input 元素
+            file_input = page.locator('input[type="file"]').first
+            if await file_input.count() == 0:
+                # 尝试点击附件按钮触发 file input 出现
+                try:
+                    await self.selectors.click(page, "attach_button")
+                    await asyncio.sleep(1)
+                    file_input = page.locator('input[type="file"]').first
+                except Exception:
+                    pass
+                
+                if await file_input.count() == 0:
+                    return UploadResult(
+                        success=False,
+                        message="File input element not found on page",
+                        file_name=file_name,
+                    )
+            
+            # 4. 上传文件
+            await file_input.set_input_files(file_path)
+            
+            # 5. 等待平台处理
+            await asyncio.sleep(3)
+            
+            # 5.5 检查重复文件弹窗
+            duplicate_modal = page.locator('[data-testid="modal-duplicate-file"]')
+            if await duplicate_modal.count() > 0 and await duplicate_modal.is_visible():
+                # 点击"确定"关闭弹窗
+                ok_btn = duplicate_modal.locator(
+                    'button:has-text("确定"), button:has-text("OK"), '
+                    'button:has-text("确认"), button:has-text("Got it")'
+                ).first
+                if await ok_btn.count() > 0:
+                    await ok_btn.click()
+                else:
+                    await page.keyboard.press("Escape")
+                await asyncio.sleep(1)
+                
+                return UploadResult(
+                    success=False,
+                    message=f"Duplicate file rejected: '{file_name}'. This file was already uploaded in this conversation.",
+                    file_name=file_name,
+                    details={"error_type": "DUPLICATE_FILE"},
+                )
+            
+            # 6. 检查页面是否出现警告（附件上限等）
+            warning = await self._check_page_warnings(page)
+            if warning:
+                return UploadResult(
+                    success=False,
+                    message=f"Upload blocked: {warning}",
+                    file_name=file_name,
+                    details={"warning": warning, "needs_new_chat": True},
+                )
+            
+            return UploadResult(
+                success=True,
+                message=f"File '{file_name}' uploaded successfully",
+                file_name=file_name,
+            )
+            
+        except Exception as e:
+            logger.error(f"upload_file failed: {e}")
+            return UploadResult(
+                success=False,
+                message=f"Failed to upload file: {e}",
+                file_name=file_name,
+                details={"error": str(e)},
+            )
+
+    async def _check_page_warnings(self, page: Page) -> Optional[str]:
+        """扫描页面上的系统级警告（附件上限、session 被踢等）。"""
+        warning_selectors = (
+            '[class*="toast"], [class*="notification"], [class*="alert"], '
+            '[class*="warning"], [role="alert"]'
+        )
+        elements = page.locator(warning_selectors)
+        count = await elements.count()
+        for i in range(count):
+            try:
+                el = elements.nth(i)
+                if not await el.is_visible():
+                    continue
+                text = (await el.text_content() or "").strip()
+                if not text:
+                    continue
+                keywords = ["附件", "上限", "limit", "maximum", "too many",
+                            "其他地方登录", "号池重进", "登录态异常"]
+                if any(kw in text.lower() for kw in [k.lower() for k in keywords]):
+                    return text
+            except Exception:
+                continue
+        # 通用模态框检测（兜底）
+        modal = page.locator('[data-state="open"][class*="fixed"][class*="inset-0"]')
+        if await modal.count() > 0:
+            # 有未处理的模态框挡住页面
+            modal_text = (await modal.first.text_content() or "").strip()[:200]
+            return f"Modal dialog blocking page: {modal_text}"
+        
+        return None
+
+    async def check_downloads(self) -> CheckDownloadsResult:
+        """扫描当前页面，查找所有可下载的文件。
+        
+        两重检测策略：
+        1. 最后一条 AI 回复中的下载链接/按钮
+        2. Aizex 嗅探面板中的下载链接
+        """
+        page = await self._get_page()
+        downloads: List[DownloadLinkInfo] = []
+        seen_hrefs: set = set()
+        idx = 0
+        
+        try:
+            # === 策略 1：最后一条 assistant 回复中查找 ===
+            last_responses = page.locator('[data-message-author-role="assistant"]')
+            resp_count = await last_responses.count()
+            
+            if resp_count > 0:
+                last_msg = last_responses.nth(resp_count - 1)
+                candidates = last_msg.locator('a, button')
+                cand_count = await candidates.count()
+                
+                for i in range(cand_count):
+                    el = candidates.nth(i)
+                    try:
+                        if not await el.is_visible():
+                            continue
+                        text = (await el.text_content() or "").strip()
+                        href = await el.get_attribute("href") or ""
+                        has_download = await el.get_attribute("download")
+                        el_class = await el.get_attribute("class") or ""
+                        
+                        is_download = (
+                            text in ("下载", "Download", "download")
+                            or "/download" in href
+                            or "/mnt/user-data/outputs/" in href
+                            or "/home/claude/" in href
+                            or has_download is not None
+                            or "download" in el_class.lower()
+                        )
+                        
+                        if is_download and (href or text) and href not in seen_hrefs:
+                            file_path = self._extract_file_path(text, href)
+                            downloads.append(DownloadLinkInfo(
+                                index=idx, text=text, href=href,
+                                file_path=file_path, source="reply",
+                            ))
+                            if href:
+                                seen_hrefs.add(href)
+                            idx += 1
+                    except Exception:
+                        continue
+            
+            # === 策略 2：Aizex 嗅探面板 ===
+            sniff_selectors = [
+                '[class*="sniff"]', '[class*="download-panel"]',
+                '[class*="file-list"]', '[class*="file-download"]',
+            ]
+            for sel in sniff_selectors:
+                panel = page.locator(sel)
+                panel_count = await panel.count()
+                if panel_count == 0:
+                    continue
+                for p in range(panel_count):
+                    btns = panel.nth(p).locator('a[href], button')
+                    btn_count = await btns.count()
+                    for i in range(btn_count):
+                        el = btns.nth(i)
+                        try:
+                            if not await el.is_visible():
+                                continue
+                            text = (await el.text_content() or "").strip()
+                            href = await el.get_attribute("href") or ""
+                            if (href or text) and href not in seen_hrefs:
+                                file_path = self._extract_file_path(text, href)
+                                downloads.append(DownloadLinkInfo(
+                                    index=idx, text=text, href=href,
+                                    file_path=file_path, source="sniff_panel",
+                                ))
+                                if href:
+                                    seen_hrefs.add(href)
+                                idx += 1
+                        except Exception:
+                            continue
+            
+            return CheckDownloadsResult(
+                success=True,
+                downloads=downloads,
+                message=f"Found {len(downloads)} downloadable files",
+            )
+            
+        except Exception as e:
+            logger.error(f"check_downloads failed: {e}")
+            return CheckDownloadsResult(
+                success=False, downloads=[],
+                message=f"Failed to check downloads: {e}",
+            )
+
+    def _extract_file_path(self, text: str, href: str) -> str:
+        """从文本或 href 中提取文件路径。"""
+        import re
+        if "/mnt/user-data/outputs/" in href:
+            return href.split("/mnt/user-data/outputs/")[-1].split("?")[0]
+        if "/home/claude/" in href:
+            return href.split("/home/claude/")[-1].split("?")[0]
+        match = re.search(r'[\w\-]+\.\w{1,10}', text)
+        if match:
+            return match.group()
+        return ""
+
+    async def click_download(self, index: int) -> DownloadActionResult:
+        """点击指定索引的下载按钮。"""
+        check_result = await self.check_downloads()
+        if not check_result.success:
+            return DownloadActionResult(
+                success=False, message=check_result.message,
+            )
+        
+        target = None
+        for dl in check_result.downloads:
+            if dl.index == index:
+                target = dl
+                break
+        
+        if target is None:
+            return DownloadActionResult(
+                success=False,
+                message=f"Download index {index} not found. Available: {[d.index for d in check_result.downloads]}",
+            )
+        
+        page = await self._get_page()
+        
+        try:
+            # 根据 href 或 text 重新定位元素
+            if target.href:
+                el = page.locator(f'a[href="{target.href}"]').first
+                if await el.count() == 0:
+                    el = page.locator(f'button[href="{target.href}"]').first
+            else:
+                el = page.locator(f'button:has-text("{target.text}")').first
+            
+            if await el.count() == 0:
+                return DownloadActionResult(
+                    success=False,
+                    message=f"Download element not found for index {index}",
+                )
+            
+            # 尝试用 expect_download 捕获下载
+            try:
+                async with page.expect_download(timeout=30000) as download_info:
+                    await el.click()
+                download = await download_info.value
+                save_dir = str(self.engine.settings.browser_downloads_dir)
+                save_path = f"{save_dir}/{download.suggested_filename}"
+                await download.save_as(save_path)
+                return DownloadActionResult(
+                    success=True,
+                    message=f"Downloaded: {download.suggested_filename}",
+                    downloaded_count=1,
+                    details={"save_path": save_path, "filename": download.suggested_filename},
+                )
+            except Exception as e:
+                # expect_download 失败，可能是新标签页打开或直接下载
+                logger.warning(f"expect_download failed, trying direct click: {e}")
+                await el.click()
+                await asyncio.sleep(3)
+                return DownloadActionResult(
+                    success=True,
+                    message=f"Clicked download for: {target.file_path or target.text}",
+                    downloaded_count=1,
+                    details={"method": "direct_click"},
+                )
+        except Exception as e:
+            return DownloadActionResult(
+                success=False,
+                message=f"Failed to download: {e}",
+                details={"error": str(e)},
+            )
+
+    async def download_all(self) -> DownloadActionResult:
+        """下载所有检测到的文件。"""
+        check_result = await self.check_downloads()
+        if not check_result.success or not check_result.downloads:
+            return DownloadActionResult(
+                success=True,
+                message="No files to download",
+                downloaded_count=0,
+            )
+        
+        downloaded = 0
+        errors = []
+        for dl in check_result.downloads:
+            result = await self.click_download(dl.index)
+            if result.success:
+                downloaded += 1
+            else:
+                errors.append(f"#{dl.index}: {result.message}")
+            await asyncio.sleep(1)
+        
+        return DownloadActionResult(
+            success=downloaded > 0,
+            message=f"Downloaded {downloaded}/{len(check_result.downloads)} files",
+            downloaded_count=downloaded,
+            details={"errors": errors} if errors else None,
+        )

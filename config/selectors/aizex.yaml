@@ -95,3 +95,22 @@ conversation_items:
 conversation_item_pattern:
   primary: 'nav a[href*="/c/"]:has-text("{title}")'
   fallback: 'a.__menu-item[href*="/c/"]:has-text("{title}")'
+
+
+# File upload selectors
+file_input:
+  primary: 'input[type="file"]'
+  fallback: 'input[accept]'
+
+attach_button:
+  primary: 'button[data-testid="composer-plus-btn"]'
+  fallback: 'button[aria-label*="附件"], button[aria-label*="Attach"]'
+
+# Download detection selectors
+download_link_in_reply:
+  primary: '[data-message-author-role="assistant"] a[download], [data-message-author-role="assistant"] a[href*="/download"], [data-message-author-role="assistant"] a[href*="/mnt/user-data/outputs/"]'
+  fallback: '[data-message-author-role="assistant"] button:has-text("下载"), [data-message-author-role="assistant"] button:has-text("Download")'
+
+sniff_panel:
+  primary: '[class*="sniff"], [class*="download-panel"], [class*="file-list"]'
+  fallback: '[class*="file-download"], [class*="detected-files"]'

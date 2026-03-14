@@ -200,6 +200,35 @@ class SelectConversationInput(BaseModel):
     )
 
 
+class UploadFileResult(ToolBase):
+    """Result of file upload."""
+    message: str = Field(default="", description="Human-readable result message")
+    file_name: str = Field(default="", description="Name of uploaded file")
+    details: Optional[Dict[str, Any]] = Field(
+        default=None,
+        description="Additional details, e.g. needs_new_chat=true if attachment limit reached"
+    )
+
+
+class DownloadLinkInfoSchema(BaseModel):
+    index: int = Field(description="Download link index")
+    text: str = Field(description="Button/link text")
+    href: str = Field(default="", description="URL if available")
+    file_path: str = Field(default="", description="Extracted file path")
+    source: str = Field(description="Where found: reply or sniff_panel")
+
+
+class CheckDownloadsResult(ToolBase):
+    downloads: List[DownloadLinkInfoSchema] = Field(default_factory=list)
+    message: str = Field(default="")
+
+
+class DownloadFileResult(ToolBase):
+    message: str = Field(default="")
+    downloaded_count: int = Field(default=0)
+    details: Optional[Dict[str, Any]] = Field(default=None)
+
+
 class RecoverSessionResult(ToolBase):
     """Result of session recovery via pool re-entry."""
     new_url: Optional[str] = Field(

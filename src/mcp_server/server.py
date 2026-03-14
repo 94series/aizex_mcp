@@ -29,6 +29,9 @@ from .schemas import (
     WaitAndGetResult,
     ConversationListResult,
     RecoverSessionResult,
+    UploadFileResult,
+    CheckDownloadsResult,
+    DownloadFileResult,
     SendMessageInput,
     SelectModelInput,
     IsGeneratingInput,
@@ -531,6 +534,120 @@ async def aizex_select_conversation(conversation_id: str = "", title: str = "") 
             error=str(e),
             message=f"Failed to select conversation: {e}",
             **error_fields,
+        )
+
+
+@mcp.tool()
+async def aizex_upload_file(file_path: str) -> UploadFileResult:
+    """上传文件到当前对话。
+
+    【规则】
+    - file_path 必须是 Mac 本地的绝对路径。
+    - 上传成功后，调用 aizex_send_message 发送附带的提示词。
+    - 如果返回 details.needs_new_chat=true，说明附件已达上限，
+      必须先调用 aizex_new_chat 新建对话，再重新上传。
+    - 不要在上传失败后自动重试，告诉用户具体错误。
+    - 不要在 AI 正在生成时上传文件。
+    """
+    service = get_service_from_context()
+    
+    try:
+        result = await service.upload_file(file_path)
+        
+        # 构建 error 相关字段
+        error_code = None
+        recoverable = None
+        suggested_action = None
+        if not result.success:
+            if result.details and result.details.get("needs_new_chat"):
+                error_code = "ATTACHMENT_LIMIT"
+                recoverable = True
+                suggested_action = "call aizex_new_chat then retry upload"
+            elif result.details and result.details.get("error_type") == "GENERATION_IN_PROGRESS":
+                error_code = "GENERATION_IN_PROGRESS"
+                recoverable = True
+                suggested_action = "wait for generation to complete, then retry"
+            else:
+                error_code = "UNKNOWN"
+                recoverable = False
+                suggested_action = "check file path and page state"
+        
+        return UploadFileResult(
+            ok=result.success,
+            state=service.state.status.value,
+            error=None if result.success else result.message,
+            error_code=error_code,
+            recoverable=recoverable,
+            suggested_action=suggested_action,
+            message=result.message,
+            file_name=result.file_name,
+            details=result.details,
+        )
+    except Exception as e:
+        return UploadFileResult(
+            ok=False,
+            state=service.state.status.value,
+            error=str(e),
+            **error_fields_from_exception(e),
+            message=f"Failed to upload file: {e}",
+        )
+
+
+@mcp.tool()
+async def aizex_check_downloads() -> CheckDownloadsResult:
+    """检查当前页面是否有可下载的文件。
+
+    扫描最后一条 AI 回复和 Aizex 嗅探面板中的下载链接。
+    返回文件列表，每个文件有 index。
+    用 aizex_download_file(index) 下载指定文件，index=-1 下载全部。
+    """
+    service = get_service_from_context()
+    try:
+        result = await service.check_downloads()
+        dl_dicts = [
+            {"index": d.index, "text": d.text, "href": d.href,
+             "file_path": d.file_path, "source": d.source}
+            for d in result.downloads
+        ]
+        return CheckDownloadsResult(
+            **tool_base_from_state(service),
+            downloads=dl_dicts,
+            message=result.message,
+        )
+    except Exception as e:
+        return CheckDownloadsResult(
+            ok=False, state=service.state.status.value,
+            error=str(e), **error_fields_from_exception(e),
+            downloads=[], message=f"Failed: {e}",
+        )
+
+
+@mcp.tool()
+async def aizex_download_file(index: int = -1) -> DownloadFileResult:
+    """下载文件。index=-1 下载全部，其他值下载指定文件。
+
+    【规则】
+    - 先调用 aizex_check_downloads 查看有哪些文件。
+    - 文件保存到 Mac 本地的 downloads 目录。
+    - 不要在 AI 还在生成时调用。
+    """
+    service = get_service_from_context()
+    try:
+        if index == -1:
+            result = await service.download_all()
+        else:
+            result = await service.download_file(index)
+        return DownloadFileResult(
+            **tool_base_from_state(service),
+            message=result.message,
+            downloaded_count=result.downloaded_count,
+            details=result.details,
+        )
+    except Exception as e:
+        return DownloadFileResult(
+            ok=False, state=service.state.status.value,
+            error=str(e), **error_fields_from_exception(e),
+            message=f"Failed: {e}",
         )
 
 
