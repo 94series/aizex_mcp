@@ -33,6 +33,14 @@ class ToolBase(BaseModel):
         default=None,
         description="建议的恢复操作，如 'call aizex_new_chat then retry'"
     )
+    session_model: Optional[str] = Field(
+        default=None,
+        description="Currently selected model name in this session, null if unknown"
+    )
+    session_conversation_id: Optional[str] = Field(
+        default=None,
+        description="Current conversation ID from page URL in this session, null if unknown"
+    )
 
 
 class HealthResult(ToolBase):
@@ -67,6 +75,14 @@ class ModelInfo(BaseModel):
     is_current: bool = Field(
         default=False,
         description="Whether this model is currently selected"
+    )
+    cost_multiplier: float = Field(
+        default=1.0,
+        description="积分倍率，如 4.0 表示一次消耗 4.0 积分。默认 1.0"
+    )
+    credit_type: str = Field(
+        default="standard",
+        description="积分类型: standard（通用积分）或 premium（高级积分）"
     )
 
 
@@ -118,6 +134,10 @@ class ResponseResult(ToolBase):
         default="",
         description="Human-readable result message"
     )
+    available_downloads: Optional[List[Dict[str, Any]]] = Field(
+        default=None,
+        description="List of downloadable files detected in the response, if any"
+    )
 
 
 class WaitAndGetResult(ResponseResult):
@@ -129,6 +149,10 @@ class WaitAndGetResult(ResponseResult):
     timeout_reached: bool = Field(
         default=False,
         description="Whether the wait timed out"
+    )
+    available_downloads: Optional[List[Dict[str, Any]]] = Field(
+        default=None,
+        description="List of downloadable files detected in the response, if any"
     )
 
 
@@ -211,11 +235,13 @@ class UploadFileResult(ToolBase):
 
 
 class DownloadLinkInfoSchema(BaseModel):
-    index: int = Field(description="Download link index")
+    index: int = Field(description="Download link index, use in aizex_download_file")
     text: str = Field(description="Button/link text")
     href: str = Field(default="", description="URL if available")
     file_path: str = Field(default="", description="Extracted file path")
+    file_name: str = Field(default="", description="Extracted file name, e.g. hello.py")
     source: str = Field(description="Where found: reply or sniff_panel")
+    message_index: int = Field(default=-1, description="Assistant message index (0=first message, -1=sniff panel)")
 
 
 class CheckDownloadsResult(ToolBase):
@@ -239,3 +265,12 @@ class RecoverSessionResult(ToolBase):
         default=None,
         description="Cookies obtained from the new session"
     )
+
+
+class CreditResult(ToolBase):
+    """积分查询结果。"""
+    credits: Optional[Dict[str, Any]] = Field(
+        default=None,
+        description="积分信息: standard_used, standard_total, standard_remaining, premium_used, premium_total, premium_remaining, fetched_at"
+    )
+    message: str = Field(default="", description="Human-readable result message")

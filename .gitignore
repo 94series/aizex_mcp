@@ -20,6 +20,8 @@ build/
 *.log
 *.pid
 nohup.out
+.last_cookies.json
+.last_chat_url
 
 # IDE
 .vscode/
@@ -36,3 +38,14 @@ test_recovery_tool.py
 clinerules
 roo_instruction_*.md
 repomix-output.xml
+
+# 多实例日志和 PID
+aizex_instance_*.log
+aizex_instance_*.pid
+.last_chat_url.*
+.last_cookies.*.json
+
+# 批处理产物
+batch_output/
+job_*.json
+!job_example.json

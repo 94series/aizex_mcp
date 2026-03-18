@@ -1,0 +1,17 @@
+{
+  "name": "示例任务",
+  "model": "Claude Sonnet 4.6",
+  "prompt": "请分析文件 {file} 的内容，提取关键信息并生成摘要。",
+  "files": [
+    "/path/to/file1.pdf",
+    "/path/to/file2.pdf"
+  ],
+  "slots": 2,
+  "pools": [
+    0,
+    3
+  ],
+  "output_dir": "batch_output/example",
+  "timeout_sec": 300,
+  "recipe": "upload_and_process"
+}

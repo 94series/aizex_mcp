@@ -38,6 +38,8 @@ class ModelInfo:
     name: str
     display_name: str
     is_current: bool = False
+    cost_multiplier: float = 1.0    # 从菜单文本 [4.0x] 提取，默认 1.0
+    credit_type: str = "standard"   # "standard" | "premium"，从 [高级积分] 提取
 
 
 @dataclass
@@ -101,7 +103,9 @@ class DownloadLinkInfo:
     text: str
     href: str
     file_path: str
-    source: str  # "reply" | "sniff_panel"
+    file_name: str         # 从 file_path 或 href 中提取的文件名，如 "hello.py"
+    source: str            # "reply" | "sniff_panel"
+    message_index: int = -1  # 该下载链接所在的 assistant 消息序号（0=第一条，-1=嗅探面板）
 
 
 @dataclass
@@ -166,6 +170,28 @@ class BrowserActions:
             if keyword in text:
                 return True
         return False
+
+    @staticmethod
+    def _parse_model_meta(raw: str) -> tuple:
+        """从模型菜单文本中提取倍率和积分类型。
+
+        例如：
+        - "GPT-5.4 Pro ...［高级积分］［4.0x" → (4.0, "premium")
+        - "Claude Sonnet 4.5 ... [4.5x" → (4.5, "standard")
+        - "GPT-4o 快速通用模型" → (1.0, "standard")
+
+        Returns:
+            (cost_multiplier, credit_type) 元组
+        """
+        import re
+        # 提取倍率：匹配 [4.0x] 或 ［4.5x 等格式
+        m = re.search(r'(\d+\.?\d*)\s*x', raw, re.IGNORECASE)
+        cost_multiplier = float(m.group(1)) if m else 1.0
+
+        # 提取积分类型：包含"高级积分"则为 premium
+        credit_type = "premium" if "高级积分" in raw else "standard"
+
+        return cost_multiplier, credit_type
 
     async def _open_model_menu(self, page: Page) -> int:
         """打开模型下拉菜单并返回 menuitem 总数。
@@ -255,14 +281,21 @@ class BrowserActions:
             group_texts: List[str] = []  # 保存分组入口的原始文本
 
             for i in range(base_count):
-                raw = (await items_loc.nth(i).text_content() or "").strip()
+                item = items_loc.nth(i)
+                raw = (await item.text_content() or "").strip()
                 if not raw:
                     continue
                 if self._is_group_entry(raw):
                     group_texts.append(raw)
                 else:
+                    # 检测是否有SVG子元素（checkmark图标）
+                    has_svg = await item.locator('svg').count() > 0
+                    cost_multiplier, credit_type = self._parse_model_meta(raw)
                     all_models.append(ModelInfo(
-                        name=raw, display_name=raw, is_current=False,
+                        name=raw, display_name=raw,
+                        is_current=has_svg,
+                        cost_multiplier=cost_multiplier,
+                        credit_type=credit_type,
                     ))
 
             await self._close_model_menu(page)
@@ -304,10 +337,17 @@ class BrowserActions:
 
                 if new_count > 0:
                     for i in range(count_before, count_after):
-                        sub = (await items_loc.nth(i).text_content() or "").strip()
+                        item = items_loc.nth(i)
+                        sub = (await item.text_content() or "").strip()
                         if sub:
+                            # 检测是否有SVG子元素（checkmark图标）
+                            has_svg = await item.locator('svg').count() > 0
+                            cost_multiplier, credit_type = self._parse_model_meta(sub)
                             all_models.append(ModelInfo(
-                                name=sub, display_name=sub[:80], is_current=False,
+                                name=sub, display_name=sub[:80],
+                                is_current=has_svg,
+                                cost_multiplier=cost_multiplier,
+                                credit_type=credit_type,
                             ))
                     logger.info(f"分组 '{g_text[:20]}': 新增 {new_count} 个子模型")
                 else:
@@ -318,6 +358,11 @@ class BrowserActions:
             # ========== 阶段 3：更新状态 ==========
             model_names = [m.name for m in all_models]
             self.state.set_available_models(model_names)
+
+            # 更新当前模型状态（基于SVG检测）
+            matched = [m.name for m in all_models if m.is_current]
+            if matched:
+                self.state.set_current_model(matched[0])
 
             top_n = len([m for m in all_models if not any(kw in m.name for kw in ["系列"])])
             return ModelListResult(
@@ -964,60 +1009,74 @@ class BrowserActions:
         
         return None
 
-    async def check_downloads(self) -> CheckDownloadsResult:
+    async def check_downloads(self, scan_all: bool = True) -> CheckDownloadsResult:
         """扫描当前页面，查找所有可下载的文件。
-        
+
+        Args:
+            scan_all: 如果为 True（默认），扫描所有 assistant 消息。
+                      如果为 False，只扫描最后一条。
+
         两重检测策略：
-        1. 最后一条 AI 回复中的下载链接/按钮
+        1. assistant 回复中的下载链接/按钮
         2. Aizex 嗅探面板中的下载链接
         """
         page = await self._get_page()
         downloads: List[DownloadLinkInfo] = []
         seen_hrefs: set = set()
         idx = 0
-        
+
         try:
-            # === 策略 1：最后一条 assistant 回复中查找 ===
+            # === 策略 1：assistant 回复中查找 ===
             last_responses = page.locator('[data-message-author-role="assistant"]')
             resp_count = await last_responses.count()
-            
+
             if resp_count > 0:
-                last_msg = last_responses.nth(resp_count - 1)
-                candidates = last_msg.locator('a, button')
-                cand_count = await candidates.count()
-                
-                for i in range(cand_count):
-                    el = candidates.nth(i)
-                    try:
-                        if not await el.is_visible():
+                # 确定扫描范围
+                if scan_all:
+                    start_msg = 0
+                else:
+                    start_msg = resp_count - 1  # 只扫描最后一条
+
+                for msg_idx in range(start_msg, resp_count):
+                    msg_el = last_responses.nth(msg_idx)
+                    candidates = msg_el.locator('a, button')
+                    cand_count = await candidates.count()
+
+                    for i in range(cand_count):
+                        el = candidates.nth(i)
+                        try:
+                            if not await el.is_visible():
+                                continue
+                            text = (await el.text_content() or "").strip()
+                            href = await el.get_attribute("href") or ""
+                            has_download = await el.get_attribute("download")
+                            el_class = await el.get_attribute("class") or ""
+
+                            is_download = (
+                                text in ("下载", "Download", "download")
+                                or "/download" in href
+                                or "/mnt/user-data/outputs/" in href
+                                or "/home/claude/" in href
+                                or has_download is not None
+                                or "download" in el_class.lower()
+                            )
+
+                            if is_download and (href or text) and href not in seen_hrefs:
+                                file_path, file_name = self._extract_file_info(text, href)
+                                downloads.append(DownloadLinkInfo(
+                                    index=idx, text=text, href=href,
+                                    file_path=file_path,
+                                    file_name=file_name,
+                                    source="reply",
+                                    message_index=msg_idx,
+                                ))
+                                if href:
+                                    seen_hrefs.add(href)
+                                idx += 1
+                        except Exception:
                             continue
-                        text = (await el.text_content() or "").strip()
-                        href = await el.get_attribute("href") or ""
-                        has_download = await el.get_attribute("download")
-                        el_class = await el.get_attribute("class") or ""
-                        
-                        is_download = (
-                            text in ("下载", "Download", "download")
-                            or "/download" in href
-                            or "/mnt/user-data/outputs/" in href
-                            or "/home/claude/" in href
-                            or has_download is not None
-                            or "download" in el_class.lower()
-                        )
-                        
-                        if is_download and (href or text) and href not in seen_hrefs:
-                            file_path = self._extract_file_path(text, href)
-                            downloads.append(DownloadLinkInfo(
-                                index=idx, text=text, href=href,
-                                file_path=file_path, source="reply",
-                            ))
-                            if href:
-                                seen_hrefs.add(href)
-                            idx += 1
-                    except Exception:
-                        continue
-            
-            # === 策略 2：Aizex 嗅探面板 ===
+
+            # === 策略 2：Aizex 嗅探面板（保持不变） ===
             sniff_selectors = [
                 '[class*="sniff"]', '[class*="download-panel"]',
                 '[class*="file-list"]', '[class*="file-download"]',
@@ -1038,23 +1097,76 @@ class BrowserActions:
                             text = (await el.text_content() or "").strip()
                             href = await el.get_attribute("href") or ""
                             if (href or text) and href not in seen_hrefs:
-                                file_path = self._extract_file_path(text, href)
+                                file_path, file_name = self._extract_file_info(text, href)
                                 downloads.append(DownloadLinkInfo(
                                     index=idx, text=text, href=href,
-                                    file_path=file_path, source="sniff_panel",
+                                    file_path=file_path,
+                                    file_name=file_name,
+                                    source="sniff_panel",
+                                    message_index=-1,
                                 ))
                                 if href:
                                     seen_hrefs.add(href)
                                 idx += 1
                         except Exception:
                             continue
-            
+
+            # === 策略 3（独立）：非 Claude 模型的文件超链接检测 ===
+            # 完全独立于策略 1 和策略 2，自行获取 locator，用 try-except 包裹
+            try:
+                all_responses = page.locator('[data-message-author-role="assistant"]')
+                total_count = await all_responses.count()
+                if total_count > 0:
+                    scan_start = 0 if scan_all else (total_count - 1)
+                    for msg_idx in range(scan_start, total_count):
+                        msg_el = all_responses.nth(msg_idx)
+                        all_links = msg_el.locator('a[href]')
+                        link_count = await all_links.count()
+
+                        file_extensions = (
+                            '.py', '.md', '.pdf', '.txt', '.csv', '.json',
+                            '.zip', '.tar', '.gz', '.docx', '.xlsx', '.pptx',
+                            '.sh', '.sql', '.ipynb', '.r',
+                        )
+
+                        for i in range(link_count):
+                            el = all_links.nth(i)
+                            try:
+                                href = await el.get_attribute("href") or ""
+                                if not href or href in seen_hrefs:
+                                    continue
+
+                                # 去掉查询参数和锚点后检查扩展名
+                                href_clean = href.lower().split('?')[0].split('#')[0]
+                                if not any(href_clean.endswith(ext) for ext in file_extensions):
+                                    continue
+
+                                if not await el.is_visible():
+                                    continue
+
+                                text = (await el.text_content() or "").strip()
+                                file_path, file_name = self._extract_file_info(text, href)
+                                downloads.append(DownloadLinkInfo(
+                                    index=idx, text=text, href=href,
+                                    file_path=file_path,
+                                    file_name=file_name,
+                                    source="reply",
+                                    message_index=msg_idx,
+                                ))
+                                seen_hrefs.add(href)
+                                idx += 1
+                            except Exception:
+                                continue
+            except Exception as e:
+                logger.debug(f"Strategy 3 (file extension scan) failed: {e}")
+
             return CheckDownloadsResult(
                 success=True,
                 downloads=downloads,
-                message=f"Found {len(downloads)} downloadable files",
+                message=f"Found {len(downloads)} downloadable files"
+                        + (f" (scanned all {resp_count} messages)" if scan_all else ""),
             )
-            
+
         except Exception as e:
             logger.error(f"check_downloads failed: {e}")
             return CheckDownloadsResult(
@@ -1062,17 +1174,58 @@ class BrowserActions:
                 message=f"Failed to check downloads: {e}",
             )
 
-    def _extract_file_path(self, text: str, href: str) -> str:
-        """从文本或 href 中提取文件路径。"""
+    def _extract_file_info(self, text: str, href: str) -> tuple:
+        """从文本或 href 中提取文件路径和文件名。
+
+        Returns:
+            (file_path, file_name) 元组
+        """
         import re
-        if "/mnt/user-data/outputs/" in href:
-            return href.split("/mnt/user-data/outputs/")[-1].split("?")[0]
-        if "/home/claude/" in href:
-            return href.split("/home/claude/")[-1].split("?")[0]
-        match = re.search(r'[\w\-]+\.\w{1,10}', text)
-        if match:
-            return match.group()
-        return ""
+        import os
+        from urllib.parse import unquote, urlparse, parse_qs
+
+        file_path = ""
+        file_name = ""
+
+        # URL 解码 href，处理 %2F 等编码
+        href_decoded = unquote(href)
+
+        # 如果文件路径在查询参数 path= 中（Aizex 嗅探面板格式），提取出来
+        # 例如 https://fi2-cla.memofun.net/claude/download-file?path=%2Fhome%2Fclaude%2Fworkflow_guide.md&id=...
+        try:
+            parsed = urlparse(href)
+            qs = parse_qs(parsed.query)
+            if 'path' in qs:
+                href_decoded = qs['path'][0]  # 用 path 参数的值替代整个 href 来提取
+        except Exception:
+            pass
+
+        # 从 href 中提取路径
+        if "/mnt/user-data/outputs/" in href_decoded:
+            file_path = href_decoded.split("/mnt/user-data/outputs/")[-1].split("?")[0]
+        elif "/home/claude/" in href_decoded:
+            file_path = href_decoded.split("/home/claude/")[-1].split("?")[0]
+
+        # 从 file_path 提取文件名
+        if file_path:
+            file_name = os.path.basename(file_path)
+
+        # 如果还没有文件名，尝试从 href 的最后一段路径提取
+        if not file_name and href_decoded:
+            href_clean = href_decoded.split("?")[0].split("#")[0]
+            basename = os.path.basename(href_clean)
+            if "." in basename and len(basename) < 100:
+                file_name = basename
+
+        # 如果还没有，从 text 中用正则匹配
+        if not file_name:
+            match = re.search(r'[\w\-]+\.\w{1,10}', text)
+            if match:
+                file_name = match.group()
+                if not file_path:
+                    file_path = file_name
+
+        return file_path, file_name
 
     async def click_download(self, index: int) -> DownloadActionResult:
         """点击指定索引的下载按钮。"""
@@ -1117,13 +1270,20 @@ class BrowserActions:
                     await el.click()
                 download = await download_info.value
                 save_dir = str(self.engine.settings.browser_downloads_dir)
-                save_path = f"{save_dir}/{download.suggested_filename}"
+                # 优先用已提取的 file_name（从 URL path 参数解码），
+                # 其次用 Playwright 的 suggested_filename（可能是 UUID）
+                from urllib.parse import unquote
+                if target.file_name:
+                    final_name = target.file_name
+                else:
+                    final_name = unquote(download.suggested_filename)
+                save_path = f"{save_dir}/{final_name}"
                 await download.save_as(save_path)
                 return DownloadActionResult(
                     success=True,
-                    message=f"Downloaded: {download.suggested_filename}",
+                    message=f"Downloaded: {final_name}",
                     downloaded_count=1,
-                    details={"save_path": save_path, "filename": download.suggested_filename},
+                    details={"save_path": save_path, "filename": final_name},
                 )
             except Exception as e:
                 # expect_download 失败，可能是新标签页打开或直接下载
@@ -1132,9 +1292,9 @@ class BrowserActions:
                 await asyncio.sleep(3)
                 return DownloadActionResult(
                     success=True,
-                    message=f"Clicked download for: {target.file_path or target.text}",
+                    message=f"Clicked download for: {target.file_name or target.file_path or target.text}",
                     downloaded_count=1,
-                    details={"method": "direct_click"},
+                    details={"method": "direct_click", "filename": target.file_name},
                 )
         except Exception as e:
             return DownloadActionResult(
@@ -1169,3 +1329,67 @@ class BrowserActions:
             downloaded_count=downloaded,
             details={"errors": errors} if errors else None,
         )
+
+    async def download_multiple(self, indices: list) -> DownloadActionResult:
+        """下载指定索引列表中的文件。
+
+        TODO（已知优化项，本次不修）：click_download 内部每次都会调用 check_downloads
+        重新扫描全页面，导致循环中有 N 次冗余扫描。download_all 也有同样问题。
+        后续可以改为先扫描一次缓存结果，再逐个点击。
+        """
+        check_result = await self.check_downloads()
+        if not check_result.success or not check_result.downloads:
+            return DownloadActionResult(
+                success=False,
+                message="No files available to download",
+                downloaded_count=0,
+            )
+
+        available_indices = {d.index for d in check_result.downloads}
+        invalid = [i for i in indices if i not in available_indices]
+        valid = [i for i in indices if i in available_indices]
+
+        if not valid:
+            return DownloadActionResult(
+                success=False,
+                message=f"None of the requested indices exist. Available: {sorted(available_indices)}. Requested: {indices}",
+                downloaded_count=0,
+            )
+
+        downloaded = 0
+        errors = []
+        for idx in valid:
+            result = await self.click_download(idx)
+            if result.success:
+                downloaded += 1
+            else:
+                errors.append(f"#{idx}: {result.message}")
+            await asyncio.sleep(1)
+
+        msg = f"Downloaded {downloaded}/{len(valid)} files"
+        if invalid:
+            msg += f" (indices not found: {invalid})"
+
+        return DownloadActionResult(
+            success=downloaded > 0,
+            message=msg,
+            downloaded_count=downloaded,
+            details={"errors": errors, "skipped_invalid": invalid} if (errors or invalid) else None,
+        )
+
+    async def refresh_page(self) -> ActionResult:
+        """刷新当前页面。用于生成卡住或页面状态异常时。"""
+        try:
+            page = await self._get_page()
+            await page.reload(wait_until='domcontentloaded', timeout=30000)
+            await asyncio.sleep(3)
+            return ActionResult(
+                success=True,
+                message="Page refreshed successfully",
+            )
+        except Exception as e:
+            return ActionResult(
+                success=False,
+                message=f"Failed to refresh page: {e}",
+                details={"error": str(e)},
+            )

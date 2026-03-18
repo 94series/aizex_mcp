@@ -1,10 +1,13 @@
 """Configuration settings for Aizex MCP."""
 
+import logging
 from pathlib import Path
 from typing import Optional
 
 from pydantic import Field
 from pydantic_settings import BaseSettings, SettingsConfigDict
+
+logger = logging.getLogger(__name__)
 
 
 class Settings(BaseSettings):
@@ -93,6 +96,17 @@ class Settings(BaseSettings):
         ge=100,
     )
 
+    # Multi-instance support
+    instance_id: str = Field(
+        default="0",
+        description="实例编号，多并发时区分不同进程。影响浏览器 profile、session 文件等路径隔离",
+    )
+    pool_index: int = Field(
+        default=0,
+        description="号池卡片索引（0-15），多并发时每个实例进不同号池",
+        ge=0,
+    )
+
     # Selector configuration
     selector_file: Path = Field(
         default=Path("config/selectors/aizex.yaml"),
@@ -100,7 +114,16 @@ class Settings(BaseSettings):
     )
 
     def ensure_directories(self) -> None:
-        """Create necessary directories if they don't exist."""
+        """Create necessary directories if they don't exist.
+        
+        多实例时按 instance_id 隔离浏览器目录，避免 Chromium SingletonLock 冲突。
+        instance_id="0" 时不加后缀，保持单实例行为不变。
+        """
+        if self.instance_id != "0":
+            suffix = f"-{self.instance_id}"
+            self.browser_user_data_dir = Path(f"{self.browser_user_data_dir}{suffix}")
+            self.browser_downloads_dir = Path(f"{self.browser_downloads_dir}{suffix}")
+            self.browser_artifacts_dir = Path(f"{self.browser_artifacts_dir}{suffix}")
         self.browser_user_data_dir.mkdir(parents=True, exist_ok=True)
         self.browser_downloads_dir.mkdir(parents=True, exist_ok=True)
         self.browser_artifacts_dir.mkdir(parents=True, exist_ok=True)

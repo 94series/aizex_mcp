@@ -39,9 +39,12 @@ info() { echo -e "   $1"; }
 cleanup() {
     pkill -f "user-data-dir=/tmp/aizex-profile" 2>/dev/null
     pkill -f "user-data-dir=/tmp/aizex-recovery-profile" 2>/dev/null
+    pkill -f "user-data-dir=/tmp/aizex-credits-profile" 2>/dev/null
     sleep 1
     rm -f /tmp/aizex-profile/SingletonLock 2>/dev/null
     rm -f /tmp/aizex-recovery-profile/SingletonLock 2>/dev/null
+    rm -f /tmp/aizex-recovery-profile-*/SingletonLock 2>/dev/null
+    rm -f /tmp/aizex-credits-profile-*/SingletonLock 2>/dev/null
 }
 
 # ---- 获取 MCP server PID ----
