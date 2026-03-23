@@ -54,6 +54,7 @@ class SessionRecovery:
             pool_index = getattr(self.settings, 'pool_index', 0)
         pw = None
         ctx = None
+        recovery_succeeded = False  # 🆕 新增标志
         try:
             pw = await async_playwright().start()
             
@@ -192,6 +193,7 @@ class SessionRecovery:
                 f"has_input={has_input} cookies={len(relevant_cookies)}"
             )
 
+            recovery_succeeded = True  # 🆕 成功标记
             return RecoveryResult(
                 success=True,
                 new_base_url=base_url,
@@ -210,10 +212,18 @@ class SessionRecovery:
                 message=f"Recovery error: {e}",
             )
         finally:
-            # Only close resources if recovery failed
-            # If recovery succeeded, we keep the context and playwright instance
-            # for adoption by the main service
-            pass
+            # 🆕 失败时关闭资源；成功时由 adopt_context 接管
+            if not recovery_succeeded:
+                try:
+                    if ctx:
+                        await ctx.close()
+                except Exception:
+                    pass
+                try:
+                    if pw:
+                        await pw.stop()
+                except Exception:
+                    pass
 
     async def _scrape_credits(self, page) -> Optional[Dict]:
         """从 pool 页面提取积分信息。
@@ -340,22 +350,26 @@ class SessionRecovery:
 
             await login_link.click()
 
-            # Wait for either: Authing page OR redirect back to aizex
+            # Wait for Authing page - usersDocument 是中间跳转，不是登录成功
             logger.info("Recovery: clicked login, waiting for redirect...")
             reached_authing = False
-            for i in range(20):
+            for i in range(30):  # 等待最多 30 秒
                 await asyncio.sleep(1)
                 url = page.url
                 if "authing" in url:
                     logger.info("Recovery: reached Authing")
                     reached_authing = True
                     break
+                # usersDocument 是中间页，继续等待它跳转到 Authing
+                if "usersDocument" in url:
+                    if i == 0:
+                        logger.info(f"Recovery: at intermediate page {url}, waiting for Authing redirect...")
+                    continue
+                # 到了 aizex.net 的其他页面（非 plusPool、非 usersDocument），
+                # 说明 Authing SSO 确实有效
                 if "aizex.net" in url and "plusPool" not in url:
-                    # 跳转到了 aizex 的其他页面（如 usersDocument），
-                    # 说明有旧的 Authing session，不需要填密码。
-                    # 但不能直接 return True，需要导航回 pool 验证。
-                    logger.info(f"Recovery: redirected to {url}, checking if pool is accessible...")
-                    await asyncio.sleep(3)  # 等 Cloudflare cookie 传播
+                    logger.info(f"Recovery: redirected to {url}, verifying pool access...")
+                    await asyncio.sleep(3)
                     return await self._verify_pool_accessible(page)
 
             if not reached_authing:
