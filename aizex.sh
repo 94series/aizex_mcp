@@ -203,6 +203,10 @@ do_stop() {
     local pid=$(get_pid)
     if [ -z "$pid" ]; then
         warn "MCP 服务未在运行"
+        # 仍然做一次完整清理，防止有漏网的
+        pkill -f "src.mcp_server.server" 2>/dev/null
+        sleep 1
+        pkill -9 -f "src.mcp_server.server" 2>/dev/null
         cleanup
         rm -f "$PID_FILE"
         echo ""
@@ -210,17 +214,26 @@ do_stop() {
     fi
 
     info "停止 MCP 服务 (PID: $pid)..."
+    
+    # 先杀主进程
     kill "$pid" 2>/dev/null
+    sleep 1
+    
+    # 再杀所有相关进程（子进程可能还活着）
+    pkill -f "src.mcp_server.server" 2>/dev/null
+    
+    # 等所有相关进程死掉，最多等 10 秒
     for i in $(seq 1 10); do
-        if ! kill -0 "$pid" 2>/dev/null; then
+        if ! pgrep -f "src.mcp_server.server" >/dev/null 2>&1; then
             break
         fi
         sleep 1
     done
 
-    if kill -0 "$pid" 2>/dev/null; then
+    # 还有残留就强杀
+    if pgrep -f "src.mcp_server.server" >/dev/null 2>&1; then
         warn "进程未响应，强制终止..."
-        kill -9 "$pid" 2>/dev/null
+        pkill -9 -f "src.mcp_server.server" 2>/dev/null
         sleep 1
     fi
 

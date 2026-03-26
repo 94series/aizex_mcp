@@ -1,0 +1,12 @@
+# 1. 翻译：config.yaml → job.json + prompt 文件
+python3 textbook/prepare.py textbook/runs/你的run目录
+
+# 2. 执行（首次跑）
+python3 -m src.batch run 你的run目录/job.json
+
+# 3. 续跑（中断后或失败重试）
+python3 -m src.batch resume 你的run目录/job.json
+之前给你写的 run.sh 就是把第 1 步和第 2 步合成一条命令，这样你不会忘记 prepare：
+
+./textbook/run.sh textbook/runs/你的run目录          # = prepare + run
+./textbook/run.sh textbook/runs/你的run目录 resume   # = prepare + resume

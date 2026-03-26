@@ -16,6 +16,7 @@ logger = logging.getLogger(__name__)
 @dataclass
 class RecoveryResult:
     """Result of a session recovery attempt."""
+
     success: bool
     new_base_url: str = ""
     cookies: List[Dict] = field(default_factory=list)
@@ -37,8 +38,7 @@ class SessionRecovery:
     """
 
     AUTHING_LOGIN_URL = (
-        "https://aizex.authing.cn/login?"
-        "app_id=659febaf2862cf366331a600&protocol=oidc"
+        "https://aizex.authing.cn/login?app_id=659febaf2862cf366331a600&protocol=oidc"
     )
     POOL_URL = "https://aizex.net/plusPool"
 
@@ -47,19 +47,23 @@ class SessionRecovery:
         self.email = settings.username
         self.password = settings.password
 
-    async def recover(self, timeout_sec: int = 120, pool_index: int = -1) -> RecoveryResult:
+    async def recover(
+        self, timeout_sec: int = 120, pool_index: int = -1
+    ) -> RecoveryResult:
         """Run the full recovery flow."""
         # -1 表示使用 settings 默认值
         if pool_index < 0:
-            pool_index = getattr(self.settings, 'pool_index', 0)
+            pool_index = getattr(self.settings, "pool_index", 0)
         pw = None
         ctx = None
-        recovery_succeeded = False  # 🆕 新增标志
+        recovery_succeeded = False
         try:
             pw = await async_playwright().start()
-            
+
             # 清理上次 recovery 可能残留的 SingletonLock，防止 "profile already in use"
-            recovery_profile = f"/tmp/aizex-recovery-profile-{self.settings.instance_id}"
+            recovery_profile = (
+                f"/tmp/aizex-recovery-profile-{self.settings.instance_id}"
+            )
             singleton_lock = os.path.join(recovery_profile, "SingletonLock")
             try:
                 if os.path.exists(singleton_lock):
@@ -70,10 +74,12 @@ class SessionRecovery:
                 # 如果删不掉，尝试删除整个 profile 目录重建
                 try:
                     shutil.rmtree(recovery_profile, ignore_errors=True)
-                    logger.info(f"Removed entire recovery profile directory: {recovery_profile}")
+                    logger.info(
+                        f"Removed entire recovery profile directory: {recovery_profile}"
+                    )
                 except Exception:
                     pass
-            
+
             ctx = await pw.chromium.launch_persistent_context(
                 user_data_dir=recovery_profile,
                 headless=False,
@@ -90,7 +96,9 @@ class SessionRecovery:
             await page.goto(self.POOL_URL, wait_until="domcontentloaded", timeout=30000)
             # 等待页面内容出现，而不是固定 5 秒
             try:
-                await page.wait_for_selector('button, a, [class*="card"]', timeout=10000)
+                await page.wait_for_selector(
+                    'button, a, [class*="card"]', timeout=10000
+                )
             except Exception:
                 pass
             await asyncio.sleep(1)  # 最小缓冲
@@ -100,7 +108,9 @@ class SessionRecovery:
             needs_login = await login_link.count() > 0 and await login_link.is_visible()
 
             if needs_login:
-                logger.info("Recovery: login required, clicking login button on pool page")
+                logger.info(
+                    "Recovery: login required, clicking login button on pool page"
+                )
                 result = await self._login_from_pool_page(page, ctx)
                 if not result:
                     return RecoveryResult(
@@ -118,7 +128,9 @@ class SessionRecovery:
                 await advanced_btn.click()
                 # 等待卡片出现，而不是固定 5 秒
                 try:
-                    await page.wait_for_selector('[class*="card-container"]:visible', timeout=10000)
+                    await page.wait_for_selector(
+                        '[class*="card-container"]:visible', timeout=10000
+                    )
                 except Exception:
                     pass
                 await asyncio.sleep(1)
@@ -144,7 +156,9 @@ class SessionRecovery:
                 )
                 pool_index = 0
 
-            logger.info(f"Recovery: found {card_count} pool cards, clicking #{pool_index}")
+            logger.info(
+                f"Recovery: found {card_count} pool cards, clicking #{pool_index}"
+            )
             pages_before = len(ctx.pages)
             await cards.nth(pool_index).click()
 
@@ -167,11 +181,12 @@ class SessionRecovery:
                     )
 
             from urllib.parse import urlparse
+
             parsed = urlparse(new_url)
             base_url = f"{parsed.scheme}://{parsed.netloc}"
 
             target_page = ctx.pages[-1] if len(ctx.pages) > pages_before else page
-            
+
             # 等待聊天页面加载 - 用条件等待而不是固定 sleep
             try:
                 await target_page.wait_for_selector("#prompt-textarea", timeout=15000)
@@ -193,7 +208,7 @@ class SessionRecovery:
                 f"has_input={has_input} cookies={len(relevant_cookies)}"
             )
 
-            recovery_succeeded = True  # 🆕 成功标记
+            recovery_succeeded = True
             return RecoveryResult(
                 success=True,
                 new_base_url=base_url,
@@ -212,7 +227,7 @@ class SessionRecovery:
                 message=f"Recovery error: {e}",
             )
         finally:
-            # 🆕 失败时关闭资源；成功时由 adopt_context 接管
+            # 失败时关闭资源；成功时由 adopt_context 接管
             if not recovery_succeeded:
                 try:
                     if ctx:
@@ -232,22 +247,23 @@ class SessionRecovery:
         在已登录的 pool 页面左侧显示。
         """
         import re
+
         try:
             # 获取页面全文
-            text = await page.inner_text('body')
+            text = await page.inner_text("body")
             result = {}
 
             # 匹配通用积分：通用 66.8/200
-            m_std = re.search(r'通用\s*(\d+\.?\d*)\s*/\s*(\d+\.?\d*)', text)
+            m_std = re.search(r"通用\s*(\d+\.?\d*)\s*/\s*(\d+\.?\d*)", text)
             if m_std:
-                result['standard_used'] = float(m_std.group(1))
-                result['standard_total'] = float(m_std.group(2))
+                result["standard_used"] = float(m_std.group(1))
+                result["standard_total"] = float(m_std.group(2))
 
             # 匹配高级积分：高级 36/100
-            m_pre = re.search(r'高级\s*(\d+\.?\d*)\s*/\s*(\d+\.?\d*)', text)
+            m_pre = re.search(r"高级\s*(\d+\.?\d*)\s*/\s*(\d+\.?\d*)", text)
             if m_pre:
-                result['premium_used'] = float(m_pre.group(1))
-                result['premium_total'] = float(m_pre.group(2))
+                result["premium_used"] = float(m_pre.group(1))
+                result["premium_total"] = float(m_pre.group(2))
 
             if result:
                 logger.info(f"Recovery: scraped credits: {result}")
@@ -297,7 +313,9 @@ class SessionRecovery:
             logger.info("fetch_credits: navigating to pool page")
             await page.goto(self.POOL_URL, wait_until="domcontentloaded", timeout=15000)
             try:
-                await page.wait_for_selector('button, a, [class*="card"]', timeout=10000)
+                await page.wait_for_selector(
+                    'button, a, [class*="card"]', timeout=10000
+                )
             except Exception:
                 pass
             await asyncio.sleep(2)
@@ -310,9 +328,13 @@ class SessionRecovery:
                 if not login_ok:
                     logger.warning("fetch_credits: login failed")
                     return None
-                await page.goto(self.POOL_URL, wait_until="domcontentloaded", timeout=15000)
+                await page.goto(
+                    self.POOL_URL, wait_until="domcontentloaded", timeout=15000
+                )
                 try:
-                    await page.wait_for_selector('button, a, [class*="card"]', timeout=10000)
+                    await page.wait_for_selector(
+                        'button, a, [class*="card"]', timeout=10000
+                    )
                 except Exception:
                     pass
                 await asyncio.sleep(2)
@@ -339,7 +361,7 @@ class SessionRecovery:
 
     async def _login_from_pool_page(self, page: Page, ctx: BrowserContext) -> bool:
         """Login by clicking the login button on the pool page.
-        
+
         流程：点击登录 → Authing 认证 → 等待跳转回 aizex → 导航到 pool 页面验证。
         """
         try:
@@ -363,18 +385,24 @@ class SessionRecovery:
                 # usersDocument 是中间页，继续等待它跳转到 Authing
                 if "usersDocument" in url:
                     if i == 0:
-                        logger.info(f"Recovery: at intermediate page {url}, waiting for Authing redirect...")
+                        logger.info(
+                            f"Recovery: at intermediate page {url}, waiting for Authing redirect..."
+                        )
                     continue
                 # 到了 aizex.net 的其他页面（非 plusPool、非 usersDocument），
                 # 说明 Authing SSO 确实有效
                 if "aizex.net" in url and "plusPool" not in url:
-                    logger.info(f"Recovery: redirected to {url}, verifying pool access...")
+                    logger.info(
+                        f"Recovery: redirected to {url}, verifying pool access..."
+                    )
                     await asyncio.sleep(3)
                     return await self._verify_pool_accessible(page)
 
             if not reached_authing:
                 if "aizex.net" in page.url:
-                    logger.info("Recovery: seems already logged in, verifying pool access...")
+                    logger.info(
+                        "Recovery: seems already logged in, verifying pool access..."
+                    )
                     await asyncio.sleep(3)
                     return await self._verify_pool_accessible(page)
                 logger.error(f"Recovery: unexpected URL {page.url}")
@@ -432,7 +460,7 @@ class SessionRecovery:
                 return await self._verify_pool_accessible(page)
             except Exception:
                 pass
-            
+
             # fallback: 轮询检查
             for i in range(10):
                 await asyncio.sleep(1)
@@ -450,36 +478,44 @@ class SessionRecovery:
 
     async def _verify_pool_accessible(self, page: Page) -> bool:
         """导航到 pool 页面，验证登录是否真正生效。
-        
+
         带重试：最多尝试 3 次，每次之间等 5 秒让 Cloudflare 完成验证。
         """
         for attempt in range(3):
             try:
-                logger.info(f"Recovery: verifying pool access (attempt {attempt + 1}/3)...")
-                await page.goto(self.POOL_URL, wait_until="domcontentloaded", timeout=30000)
+                logger.info(
+                    f"Recovery: verifying pool access (attempt {attempt + 1}/3)..."
+                )
+                await page.goto(
+                    self.POOL_URL, wait_until="domcontentloaded", timeout=30000
+                )
                 try:
-                    await page.wait_for_selector('button, a, [class*="card"]', timeout=10000)
+                    await page.wait_for_selector(
+                        'button, a, [class*="card"]', timeout=10000
+                    )
                 except Exception:
                     pass
                 await asyncio.sleep(2)
-                
+
                 # 检查是否还需要登录
                 login_link = page.locator('text="登录/注册"')
-                needs_login = await login_link.count() > 0 and await login_link.is_visible()
-                
+                needs_login = (
+                    await login_link.count() > 0 and await login_link.is_visible()
+                )
+
                 if not needs_login:
                     logger.info("Recovery: pool page accessible, login verified")
                     return True
-                
+
                 logger.warning(
                     f"Recovery: pool page still shows login required "
                     f"(attempt {attempt + 1}/3), waiting..."
                 )
                 await asyncio.sleep(5)  # 等 Cloudflare 验证完成
-                
+
             except Exception as e:
                 logger.warning(f"Recovery: pool access check failed: {e}")
                 await asyncio.sleep(5)
-        
+
         logger.error("Recovery: pool page still requires login after 3 attempts")
         return False

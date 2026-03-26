@@ -1,0 +1,31 @@
+# 教材生成配置模板
+# 复制此文件到新目录并修改
+
+book:
+  name: "教材名称"                    # 教材标题
+
+runtime:
+  model: "Claude Opus 4.6 Thinking"   # 使用的模型
+  slots: 3                            # 并发 slot 数（建议 1-4）
+  pools: [0, 1, 2]                    # 号池编号列表（长度 = slots）
+  turns_per_session: 5                # 每 N 轮开新会话并上传参考文件
+  timeout_sec: 600                    # 单任务超时（秒）
+
+uploads:                              # 参考文件路径（支持绝对路径和相对路径）
+  - /path/to/book.md                  # 绝对路径
+  - ../../chapters/reference_book.md  # 相对路径（相对于此 config.yaml）
+
+output_dir: textbook/output/book_name # 输出目录
+
+system_prompt: |
+  
+lessons:
+  - title: "第1课标题"
+    prompt: |
+     
+
+  - title: "第2课标题"
+    prompt: |
+     
+
+  # 添加更多课程...

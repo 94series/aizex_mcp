@@ -22,6 +22,7 @@ build/
 nohup.out
 .last_cookies.json
 .last_chat_url
+runtime/
 
 # IDE
 .vscode/

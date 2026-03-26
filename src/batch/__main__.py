@@ -11,18 +11,60 @@ import argparse
 import asyncio
 import json
 import logging
+import subprocess
 import sys
+import time
 from pathlib import Path
 
-from src.batch.runner import JobConfig, JobRunner, RECIPES
 from src.batch.history import History
+from src.batch.runner import RECIPES, JobConfig, JobRunner
+
+
+def _setup_logging(config):
+    """统一日志：终端 + 文件双输出。"""
+    log_dir = Path(config.output_dir)
+    log_dir.mkdir(parents=True, exist_ok=True)
+    logging.basicConfig(
+        level=logging.INFO,
+        format="%(asctime)s [%(name)s] %(levelname)s: %(message)s",
+        datefmt="%H:%M:%S",
+        handlers=[
+            logging.StreamHandler(),
+            logging.FileHandler(log_dir / "batch.log", encoding="utf-8"),
+        ],
+    )
+
+
+def _cleanup_orphan_browsers():
+    """清理孤儿浏览器进程。"""
+    subprocess.run(
+        ["pkill", "-f", "user-data-dir=/tmp/aizex-recovery-profile"],
+        capture_output=True,
+    )
 
 
 def cmd_run(args):
     """执行 job。"""
     config = JobConfig.from_file(args.job)
-    runner = JobRunner(config)
-    asyncio.run(runner.run(resume=False))
+    _setup_logging(config)
+    if args.auto_resume:
+        for round_num in range(1, (args.max_rounds or 3) + 1):
+            runner = JobRunner(config)
+            summary = asyncio.run(runner.run(resume=(round_num > 1)))
+            if summary.get("failed", 0) == 0:
+                print(f"✅ 全部完成（{round_num} 轮）")
+                return
+            if round_num < (args.max_rounds or 3):
+                wait = 30 * round_num
+                print(
+                    f"⚠️  第 {round_num} 轮有 {summary['failed']} 个失败，{wait}s 后重试..."
+                )
+                _cleanup_orphan_browsers()
+                time.sleep(wait)
+        print(f"❌ {args.max_rounds} 轮后仍有失败任务")
+    else:
+        runner = JobRunner(config)
+        asyncio.run(runner.run(resume=args.resume))
 
 
 def cmd_resume(args):
@@ -51,7 +93,7 @@ def cmd_status(args):
     # 显示失败的任务
     failed = [r for r in records if r.status == "failed"]
     if failed:
-        print(f"\n失败的任务：")
+        print("\n失败的任务：")
         for r in failed:
             file_name = Path(r.file).name if r.file else "(no file)"
             print(f"  - {file_name}: {r.error}")
@@ -65,15 +107,12 @@ def cmd_create(args):
         "name": "示例任务",
         "model": "Claude Sonnet 4.5",
         "prompt": "请分析文件 {file} 的内容，提取关键信息并生成摘要。",
-        "files": [
-            "/path/to/file1.pdf",
-            "/path/to/file2.pdf"
-        ],
+        "files": ["/path/to/file1.pdf", "/path/to/file2.pdf"],
         "slots": 2,
         "pools": [0, 3],
         "output_dir": "batch_output/example",
         "timeout_sec": 300,
-        "recipe": "upload_and_process"
+        "recipe": "upload_and_process",
     }
 
     output_path = args.output or "job_example.json"
@@ -82,8 +121,8 @@ def cmd_create(args):
 
     print(f"✅ 示例 job 文件已创建: {output_path}")
     print(f"\n可用的 recipe: {', '.join(RECIPES.keys())}")
-    print(f"\n提示词中 {{file}} 会被替换为当前处理的文件名")
-    print(f"files 列表为空或每项为空字符串时，只发提示词不上传文件")
+    print("\n提示词中 {file} 会被替换为当前处理的文件名")
+    print("files 列表为空或每项为空字符串时，只发提示词不上传文件")
     print(f"\n编辑后运行: python3 -m src.batch run {output_path}")
 
 
@@ -97,6 +136,13 @@ def main():
     # run
     p_run = subparsers.add_parser("run", help="执行 job")
     p_run.add_argument("job", help="Job JSON 文件路径")
+    p_run.add_argument("--resume", action="store_true", help="跳过已成功的任务")
+    p_run.add_argument(
+        "--auto-resume", action="store_true", help="自动重试失败任务（最多 N 轮）"
+    )
+    p_run.add_argument(
+        "--max-rounds", type=int, default=3, help="--auto-resume 最大重试轮数"
+    )
     p_run.set_defaults(func=cmd_run)
 
     # resume

@@ -113,17 +113,36 @@ class Settings(BaseSettings):
         description="Path to the YAML file containing CSS selectors",
     )
 
+    def _ensure_instance_suffix(self, path: Path) -> Path:
+        """确保路径只追加一次 instance_id 后缀。"""
+        if self.instance_id == "0":
+            return path
+
+        suffix = f"-{self.instance_id}"
+        text = str(path)
+
+        if text.endswith(suffix):
+            return path
+
+        return Path(text + suffix)
+
     def ensure_directories(self) -> None:
         """Create necessary directories if they don't exist.
         
         多实例时按 instance_id 隔离浏览器目录，避免 Chromium SingletonLock 冲突。
         instance_id="0" 时不加后缀，保持单实例行为不变。
+        并且该方法必须是幂等的：重复调用不能重复追加后缀。
         """
-        if self.instance_id != "0":
-            suffix = f"-{self.instance_id}"
-            self.browser_user_data_dir = Path(f"{self.browser_user_data_dir}{suffix}")
-            self.browser_downloads_dir = Path(f"{self.browser_downloads_dir}{suffix}")
-            self.browser_artifacts_dir = Path(f"{self.browser_artifacts_dir}{suffix}")
+        self.browser_user_data_dir = self._ensure_instance_suffix(
+            self.browser_user_data_dir
+        )
+        self.browser_downloads_dir = self._ensure_instance_suffix(
+            self.browser_downloads_dir
+        )
+        self.browser_artifacts_dir = self._ensure_instance_suffix(
+            self.browser_artifacts_dir
+        )
+
         self.browser_user_data_dir.mkdir(parents=True, exist_ok=True)
         self.browser_downloads_dir.mkdir(parents=True, exist_ok=True)
         self.browser_artifacts_dir.mkdir(parents=True, exist_ok=True)

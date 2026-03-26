@@ -5,10 +5,13 @@ with lifespan management for browser resources.
 """
 
 import asyncio
+import logging
 import time
 from contextlib import asynccontextmanager
 from dataclasses import dataclass
 from typing import Optional, Dict, Any
+
+logger = logging.getLogger(__name__)
 
 from mcp.server import FastMCP
 
@@ -41,10 +44,10 @@ from .schemas import (
 )
 
 
-
 @dataclass
 class AppContext:
     """Application context passed through lifespan."""
+
     service: AizexService
 
 
@@ -70,7 +73,9 @@ async def app_lifespan(server: FastMCP):
             engine = BrowserEngine(settings, state_machine)
             auth = LoginManager(settings, state_machine, selectors)
             actions = BrowserActions(engine, selectors, state_machine)
-            _service = AizexService(settings, selectors, engine, auth, actions, state_machine)
+            _service = AizexService(
+                settings, selectors, engine, auth, actions, state_machine
+            )
             await _service.startup()
         _service_ref_count += 1
 
@@ -100,35 +105,41 @@ def get_service_from_context() -> AizexService:
     return _service
 
 
-def tool_base_from_state(service: AizexService, action_success: bool = True) -> Dict[str, Any]:
+def tool_base_from_state(
+    service: AizexService, action_success: bool = True
+) -> Dict[str, Any]:
     """Create base tool response from service state."""
     snapshot = service.state.snapshot
-    
+
     # 提取当前会话信息（从页面 URL 中获取 conversation_id）
     current_conversation_title = None
     current_conversation_id = None
     current_model = None
-    
+
     try:
         if snapshot:
             current_model = snapshot.current_model
     except Exception:
         pass
-    
+
     # 尝试从 service 的缓存中获取当前对话信息
     try:
         page_url = ""
-        if snapshot and hasattr(snapshot, 'page_url'):
+        if snapshot and hasattr(snapshot, "page_url"):
             page_url = snapshot.page_url or ""
-        
+
         # 从 URL 提取 conversation_id：https://xxx.memofun.net/c/{conv_id}
-        if '/c/' in page_url:
-            current_conversation_id = page_url.split('/c/')[-1].split('?')[0].split('/')[0]
+        if "/c/" in page_url:
+            current_conversation_id = (
+                page_url.split("/c/")[-1].split("?")[0].split("/")[0]
+            )
     except Exception:
         pass
-    
+
     return {
-        "ok": action_success and service.state.status == AizexStatus.READY and service._session_valid,
+        "ok": action_success
+        and service.state.status == AizexStatus.READY
+        and service._session_valid,
         "state": service.state.status.value,
         "error": snapshot.last_error if snapshot else None,
         # 新增的三个字段，正常情况（无错误）时为 None
@@ -142,16 +153,17 @@ def tool_base_from_state(service: AizexService, action_success: bool = True) -> 
 
 def error_fields_from_exception(e: Exception) -> Dict[str, Any]:
     """从异常提取 error_code, recoverable, suggested_action 三个字段。
-    
+
     根据异常类型和 details 映射到标准化的错误代码和恢复建议。
     """
     from src.core.errors import AizexError, ErrorCode
-    
+    from src.core.error_classifier import classify_response, ResponseCategory
+
     # 默认值
     error_code = "UNKNOWN"
     recoverable = False
     suggested_action = "Report this error to the system administrator"
-    
+
     if isinstance(e, AizexError):
         # 从 AizexError 的 details 中提取错误代码
         if e.details:
@@ -160,14 +172,16 @@ def error_fields_from_exception(e: Exception) -> Dict[str, Any]:
                 if code.value == e.details:
                     error_code = code.value
                     break
-        
+
         # 根据错误代码设置 recoverable 和 suggested_action
         if error_code == "SESSION_KICKED":
             recoverable = False
             suggested_action = "call aizex_recover_session or wait for manual recovery"
         elif error_code == "CLOUDFLARE_BLOCKED":
             recoverable = False
-            suggested_action = "manual intervention required to solve Cloudflare challenge"
+            suggested_action = (
+                "manual intervention required to solve Cloudflare challenge"
+            )
         elif error_code == "LOGIN_REQUIRED":
             recoverable = False
             suggested_action = "call aizex_recover_session to re-authenticate"
@@ -192,11 +206,35 @@ def error_fields_from_exception(e: Exception) -> Dict[str, Any]:
         elif error_code == "TIMEOUT":
             recoverable = True
             suggested_action = "increase timeout or retry with shorter content"
-    
+
+    # ── 阶段 2（新增）：ErrorClassifier 对异常消息做文本分类 ──
+    if error_code == "UNKNOWN":
+        error_msg_raw = str(e)
+        cat, kw, conf = classify_response(error_msg_raw)
+
+        if cat == ResponseCategory.SESSION_KICKED and conf >= 0.5:
+            return {
+                "error_code": "SESSION_KICKED",
+                "recoverable": False,
+                "suggested_action": "call aizex_recover_session or wait for manual recovery",
+            }
+        elif cat == ResponseCategory.RATE_LIMITED and conf >= 0.5:
+            return {
+                "error_code": "SEND_COOLDOWN",
+                "recoverable": True,
+                "suggested_action": "wait 15 seconds and retry",
+            }
+        elif cat == ResponseCategory.NETWORK_ERROR and conf >= 0.5:
+            return {
+                "error_code": "PAGE_NAVIGATION_LOST",
+                "recoverable": True,
+                "suggested_action": "service will attempt automatic navigation recovery",
+            }
+
     # 根据异常类型进一步细化（即使没有 error_code）
     # 注意：匹配顺序要从具体到通用，不要让通用规则吃掉具体情况
     error_msg = str(e).lower()
-    
+
     # 1. 首先检查最具体的错误类型
     if "browser has been closed" in error_msg:
         error_code = "PAGE_NAVIGATION_LOST"
@@ -207,14 +245,12 @@ def error_fields_from_exception(e: Exception) -> Dict[str, Any]:
         recoverable = True
         suggested_action = "service will attempt automatic navigation recovery"
     # 2. 检查导航超时（Page.goto: Timeout）
-    elif ("timeout" in error_msg or "超时" in error_msg) and ("goto" in error_msg or "page" in error_msg):
+    elif ("timeout" in error_msg or "超时" in error_msg) and (
+        "goto" in error_msg or "page" in error_msg
+    ):
         error_code = "TIMEOUT"
         recoverable = True
         suggested_action = "retry the operation"
-    elif "其他地方登录" in error_msg or "session kicked" in error_msg or "登录态异常" in error_msg or "重新登录" in error_msg or "号池重进" in error_msg or "session expired" in error_msg:
-        error_code = "SESSION_KICKED"
-        recoverable = False
-        suggested_action = "call aizex_recover_session"
     elif "cloudflare" in error_msg or "challenge" in error_msg:
         error_code = "CLOUDFLARE_BLOCKED"
         recoverable = False
@@ -231,7 +267,7 @@ def error_fields_from_exception(e: Exception) -> Dict[str, Any]:
         error_code = "TIMEOUT"
         recoverable = True
         suggested_action = "increase timeout or retry"
-    
+
     return {
         "error_code": error_code,
         "recoverable": recoverable,
@@ -246,9 +282,9 @@ def _build_success_response(
     **fields,
 ):
     """构建成功路径的工具返回值。
-    
+
     统一处理 tool_base_from_state + action_success + 业务字段的拼装。
-    
+
     Args:
         result_class: 返回值的 Pydantic model 类（如 ActionResult, ModelListResult）
         service: AizexService 实例
@@ -266,9 +302,9 @@ def _build_error_response(
     **default_fields,
 ):
     """构建异常路径的工具返回值。
-    
+
     统一处理 ok=False + error_fields_from_exception + 默认业务字段的拼装。
-    
+
     Args:
         result_class: 返回值的 Pydantic model 类
         service: AizexService 实例
@@ -292,7 +328,7 @@ async def aizex_health() -> HealthResult:
     如果 state 不是 READY，不要调用其他工具。"""
     service = get_service_from_context()
     health = await service.health()
-    
+
     # Convert to schema
     snapshot_dict = None
     if health.snapshot:
@@ -303,7 +339,7 @@ async def aizex_health() -> HealthResult:
             "available_models": health.snapshot.get("available_models"),
             "last_error": health.snapshot.get("last_error"),
         }
-    
+
     return HealthResult(
         **tool_base_from_state(service),
         page_url=health.page_url,
@@ -318,7 +354,7 @@ async def aizex_new_chat() -> ActionResult:
 
     【使用顺序】
     正确流程：aizex_new_chat → aizex_select_model → aizex_send_message
-    
+
     新建对话后会重置模型选择，如果需要指定模型，
     必须在 new_chat 之后、send_message 之前调用 select_model。
     """
@@ -326,13 +362,17 @@ async def aizex_new_chat() -> ActionResult:
     try:
         result = await service.new_chat()
         return _build_success_response(
-            ActionResult, service, result.success,
+            ActionResult,
+            service,
+            result.success,
             message=result.message,
             details=result.details,
         )
     except Exception as e:
         return _build_error_response(
-            ActionResult, service, e,
+            ActionResult,
+            service,
+            e,
             message=f"Failed to create new chat: {e}",
         )
 
@@ -354,14 +394,18 @@ async def aizex_list_models() -> ModelListResult:
             for m in result.models
         ]
         return _build_success_response(
-            ModelListResult, service, result.success,
+            ModelListResult,
+            service,
+            result.success,
             models=model_dicts,
             current_model=result.current_model,
             message=result.message,
         )
     except Exception as e:
         return _build_error_response(
-            ModelListResult, service, e,
+            ModelListResult,
+            service,
+            e,
             models=[],
             current_model=None,
             message=f"Failed to list models: {e}",
@@ -384,13 +428,17 @@ async def aizex_select_model(model_name: str) -> ActionResult:
     try:
         result = await service.select_model(model_name)
         return _build_success_response(
-            ActionResult, service, result.success,
+            ActionResult,
+            service,
+            result.success,
             message=result.message,
             details=result.details,
         )
     except Exception as e:
         return _build_error_response(
-            ActionResult, service, e,
+            ActionResult,
+            service,
+            e,
             message=f"Failed to select model '{model_name}': {e}",
         )
 
@@ -426,13 +474,17 @@ async def aizex_send_message(text: str) -> ActionResult:
         result = await service.send_message(text)
         _last_send_time = time.time()
         return _build_success_response(
-            ActionResult, service, result.success,
+            ActionResult,
+            service,
+            result.success,
             message=result.message,
             details=result.details,
         )
     except Exception as e:
         return _build_error_response(
-            ActionResult, service, e,
+            ActionResult,
+            service,
+            e,
             message=f"Failed to send message: {e}",
         )
 
@@ -444,7 +496,9 @@ async def aizex_is_generating(use_text_fallback: bool = False) -> GeneratingResu
     try:
         result = await service.is_generating(use_text_fallback=use_text_fallback)
         return _build_success_response(
-            GeneratingResult, service, True,  # is_generating 没有 success 字段
+            GeneratingResult,
+            service,
+            True,  # is_generating 没有 success 字段
             is_generating=result.is_generating,
             signal_type=result.signal_type,
             partial_text=result.partial_text,
@@ -452,7 +506,9 @@ async def aizex_is_generating(use_text_fallback: bool = False) -> GeneratingResu
         )
     except Exception as e:
         return _build_error_response(
-            GeneratingResult, service, e,
+            GeneratingResult,
+            service,
+            e,
             is_generating=False,
             signal_type="error",
             message=f"Failed to check generation status: {e}",
@@ -491,7 +547,9 @@ async def aizex_get_last_response() -> ResponseResult:
             msg += f" | {len(available_downloads)} files available for download, use aizex_check_downloads to see details"
 
         return _build_success_response(
-            ResponseResult, service, result.success,
+            ResponseResult,
+            service,
+            result.success,
             text=result.text,
             is_partial=result.is_partial,
             message=msg,
@@ -499,7 +557,9 @@ async def aizex_get_last_response() -> ResponseResult:
         )
     except Exception as e:
         return _build_error_response(
-            ResponseResult, service, e,
+            ResponseResult,
+            service,
+            e,
             text="",
             is_partial=False,
             message=f"Failed to get last response: {e}",
@@ -519,11 +579,11 @@ async def aizex_wait_and_get(timeout_sec: int = 900) -> WaitAndGetResult:
     """
     service = get_service_from_context()
     start_time = time.time()
-    
+
     try:
         result = await service.wait_and_get(timeout_sec)
         wait_time = time.time() - start_time
-        
+
         # 自动检查下载
         available_downloads = []
         if result.text:
@@ -543,14 +603,16 @@ async def aizex_wait_and_get(timeout_sec: int = 900) -> WaitAndGetResult:
                     ]
             except Exception:
                 pass  # 下载检测失败不影响主流程
-        
+
         # 如果有下载文件，在 message 末尾追加提示
         msg = result.message
         if available_downloads:
             msg += f" | {len(available_downloads)} files available for download, use aizex_check_downloads to see details"
-        
+
         return _build_success_response(
-            WaitAndGetResult, service, result.success,
+            WaitAndGetResult,
+            service,
+            result.success,
             text=result.text,
             is_partial=result.is_partial,
             message=msg,
@@ -558,22 +620,72 @@ async def aizex_wait_and_get(timeout_sec: int = 900) -> WaitAndGetResult:
             timeout_reached=False,
             available_downloads=available_downloads if available_downloads else None,
         )
-    except asyncio.TimeoutError as e:
+    except (TimeoutError, asyncio.TimeoutError) as e:
+        # catch 两种 TimeoutError + refresh 恢复
         wait_time = time.time() - start_time
-        return WaitAndGetResult(
-            ok=False,
-            state=service.state.status.value,
-            error=str(e),
-            text="",
-            is_partial=False,
-            message=f"Wait timed out after {wait_time:.1f} seconds",
-            wait_time_sec=wait_time,
-            timeout_reached=True,
+        logger.warning(
+            f"aizex_wait_and_get timed out after {wait_time:.1f}s, "
+            f"attempting refresh recovery..."
         )
+
+        # 尝试恢复：refresh 后拿最后一条回复
+        recovered_text = ""
+        recovered = False
+        try:
+            await service.refresh_page()
+            await asyncio.sleep(3)
+            last = await service.get_last_response()
+            if last.success and last.text and len(last.text) > 100:
+                from src.core.error_classifier import is_error_response
+
+                if not is_error_response(last.text):
+                    recovered_text = last.text
+                    recovered = True
+                    logger.info(
+                        f"aizex_wait_and_get: refresh recovery succeeded "
+                        f"({len(recovered_text)} chars)"
+                    )
+        except Exception as recovery_err:
+            logger.warning(
+                f"aizex_wait_and_get: refresh recovery failed: {recovery_err}"
+            )
+
+        if recovered:
+            # 恢复成功：返回内容，但标记 timeout_reached=True
+            return _build_success_response(
+                WaitAndGetResult,
+                service,
+                True,
+                text=recovered_text,
+                is_partial=False,
+                message=f"Recovered after timeout ({wait_time:.1f}s): "
+                f"content retrieved via refresh",
+                wait_time_sec=wait_time,
+                timeout_reached=True,
+                available_downloads=None,
+            )
+        else:
+            # 恢复失败
+            return WaitAndGetResult(
+                ok=False,
+                state=service.state.status.value,
+                error=str(e),
+                text="",
+                is_partial=False,
+                message=f"Timed out after {wait_time:.1f}s. "
+                f"Try aizex_refresh_page then aizex_get_last_response.",
+                wait_time_sec=wait_time,
+                timeout_reached=True,
+                error_code="TIMEOUT",
+                recoverable=True,
+                suggested_action="call aizex_refresh_page then aizex_get_last_response",
+            )
     except Exception as e:
         wait_time = time.time() - start_time
         return _build_error_response(
-            WaitAndGetResult, service, e,
+            WaitAndGetResult,
+            service,
+            e,
             text="",
             is_partial=False,
             message=f"Failed during wait_and_get: {e}",
@@ -592,29 +704,37 @@ async def aizex_list_conversations() -> ConversationListResult:
 
         conv_dicts = []
         for conv in result.conversations:
-            conv_dicts.append({
-                "title": conv.title,
-                "conversation_id": conv.conversation_id,
-                "href": conv.href,
-                "is_current": conv.is_current,
-            })
+            conv_dicts.append(
+                {
+                    "title": conv.title,
+                    "conversation_id": conv.conversation_id,
+                    "href": conv.href,
+                    "is_current": conv.is_current,
+                }
+            )
 
         return _build_success_response(
-            ConversationListResult, service, result.success,
+            ConversationListResult,
+            service,
+            result.success,
             conversations=conv_dicts,
             current_conversation_id=result.current_conversation_id,
             message=result.message,
         )
     except Exception as e:
         return _build_error_response(
-            ConversationListResult, service, e,
+            ConversationListResult,
+            service,
+            e,
             conversations=[],
             message=f"Failed to list conversations: {e}",
         )
 
 
 @mcp.tool()
-async def aizex_select_conversation(conversation_id: str = "", title: str = "") -> ActionResult:
+async def aizex_select_conversation(
+    conversation_id: str = "", title: str = ""
+) -> ActionResult:
     """切换到指定对话。用 conversation_id（精确）或 title（模糊）匹配。
     切换后确认返回值成功再做下一步操作。"""
     service = get_service_from_context()
@@ -624,13 +744,17 @@ async def aizex_select_conversation(conversation_id: str = "", title: str = "") 
             conversation_id=conversation_id, title=title
         )
         return _build_success_response(
-            ActionResult, service, result.success,
+            ActionResult,
+            service,
+            result.success,
             message=result.message,
             details=result.details,
         )
     except Exception as e:
         return _build_error_response(
-            ActionResult, service, e,
+            ActionResult,
+            service,
+            e,
             message=f"Failed to select conversation: {e}",
         )
 
@@ -648,13 +772,13 @@ async def aizex_upload_file(file_path: str) -> UploadFileResult:
     - 不要在 AI 正在生成时上传文件。
     """
     service = get_service_from_context()
-    
+
     try:
         result = await service.upload_file(file_path)
-        
+
         # 先获取基础字段
         base = tool_base_from_state(service, action_success=result.success)
-        
+
         # 覆盖错误字段（如果上传失败）
         if not result.success:
             if result.details and result.details.get("needs_new_chat"):
@@ -662,12 +786,17 @@ async def aizex_upload_file(file_path: str) -> UploadFileResult:
                 base["recoverable"] = True
                 base["suggested_action"] = "call aizex_new_chat then retry upload"
                 base["error"] = result.message
-            elif result.details and result.details.get("error_type") == "GENERATION_IN_PROGRESS":
+            elif (
+                result.details
+                and result.details.get("error_type") == "GENERATION_IN_PROGRESS"
+            ):
                 base["error_code"] = "GENERATION_IN_PROGRESS"
                 base["recoverable"] = True
                 base["suggested_action"] = "wait for generation to complete, then retry"
                 base["error"] = result.message
-            elif result.details and result.details.get("error_type") == "DUPLICATE_FILE":
+            elif (
+                result.details and result.details.get("error_type") == "DUPLICATE_FILE"
+            ):
                 base["error_code"] = "DUPLICATE_FILE"
                 base["recoverable"] = False
                 base["suggested_action"] = "use a different file or rename the file"
@@ -677,7 +806,7 @@ async def aizex_upload_file(file_path: str) -> UploadFileResult:
                 base["recoverable"] = False
                 base["suggested_action"] = "check file path and page state"
                 base["error"] = result.message
-        
+
         return UploadFileResult(
             **base,
             message=result.message,
@@ -686,7 +815,9 @@ async def aizex_upload_file(file_path: str) -> UploadFileResult:
         )
     except Exception as e:
         return _build_error_response(
-            UploadFileResult, service, e,
+            UploadFileResult,
+            service,
+            e,
             message=f"Failed to upload file: {e}",
         )
 
@@ -719,13 +850,17 @@ async def aizex_check_downloads(scan_all: bool = True) -> CheckDownloadsResult:
             for d in result.downloads
         ]
         return _build_success_response(
-            CheckDownloadsResult, service, result.success,
+            CheckDownloadsResult,
+            service,
+            result.success,
             downloads=dl_dicts,
             message=result.message,
         )
     except Exception as e:
         return _build_error_response(
-            CheckDownloadsResult, service, e,
+            CheckDownloadsResult,
+            service,
+            e,
             downloads=[],
             message=f"Failed: {e}",
         )
@@ -758,7 +893,8 @@ async def aizex_download_file(index: str = "-1") -> DownloadFileResult:
             indices = _parse_index_spec(index_str)
             if len(indices) == 0:
                 return _build_error_response(
-                    DownloadFileResult, service,
+                    DownloadFileResult,
+                    service,
                     ValueError(f"Invalid index format: '{index_str}'"),
                     message=f"Invalid index format: '{index_str}'. Use -1 for all, single number, comma-separated, or range like 1-3",
                 )
@@ -768,14 +904,18 @@ async def aizex_download_file(index: str = "-1") -> DownloadFileResult:
                 result = await service.download_multiple(indices)
 
         return _build_success_response(
-            DownloadFileResult, service, result.success,
+            DownloadFileResult,
+            service,
+            result.success,
             message=result.message,
             downloaded_count=result.downloaded_count,
             details=result.details,
         )
     except Exception as e:
         return _build_error_response(
-            DownloadFileResult, service, e,
+            DownloadFileResult,
+            service,
+            e,
             message=f"Failed: {e}",
         )
 
@@ -826,20 +966,24 @@ async def aizex_refresh_page() -> ActionResult:
     - AI 生成卡住不动时
     - 页面状态异常时
     - wait_and_get 超时后需要重置页面状态
-    
+
     刷新后可能需要重新发送消息。
     """
     service = get_service_from_context()
     try:
         result = await service.refresh_page()
         return _build_success_response(
-            ActionResult, service, result.success,
+            ActionResult,
+            service,
+            result.success,
             message=result.message,
             details=result.details,
         )
     except Exception as e:
         return _build_error_response(
-            ActionResult, service, e,
+            ActionResult,
+            service,
+            e,
             message=f"Failed to refresh page: {e}",
         )
 
@@ -856,13 +1000,17 @@ async def aizex_recover_session(timeout_sec: int = 120) -> RecoverSessionResult:
     try:
         result = await service.recover_session(timeout_sec=timeout_sec)
         return _build_success_response(
-            RecoverSessionResult, service, result.success,
-            new_url=getattr(result, 'new_url', getattr(result, 'new_base_url', None)),
-            cookies=getattr(result, 'cookies', None),
+            RecoverSessionResult,
+            service,
+            result.success,
+            new_url=getattr(result, "new_url", getattr(result, "new_base_url", None)),
+            cookies=getattr(result, "cookies", None),
         )
     except Exception as e:
         return _build_error_response(
-            RecoverSessionResult, service, e,
+            RecoverSessionResult,
+            service,
+            e,
             new_url=None,
             cookies=None,
         )
@@ -890,21 +1038,26 @@ async def aizex_check_credits(force_refresh: bool = False) -> CreditResult:
         result = await service.check_credits(force_refresh=force_refresh)
         if result:
             return _build_success_response(
-                CreditResult, service, True,
+                CreditResult,
+                service,
+                True,
                 credits=result,
                 message=f"Credits: standard {result.get('standard_remaining', '?')}/{result.get('standard_total', '?')}, "
-                        f"premium {result.get('premium_remaining', '?')}/{result.get('premium_total', '?')}",
+                f"premium {result.get('premium_remaining', '?')}/{result.get('premium_total', '?')}",
             )
         else:
             return _build_error_response(
-                CreditResult, service,
+                CreditResult,
+                service,
                 RuntimeError("Failed to fetch credits"),
                 credits=None,
                 message="Failed to fetch credits. Try force_refresh=true or run recover_session first.",
             )
     except Exception as e:
         return _build_error_response(
-            CreditResult, service, e,
+            CreditResult,
+            service,
+            e,
             credits=None,
             message=f"Failed to check credits: {e}",
         )
@@ -916,5 +1069,6 @@ app = mcp.streamable_http_app()
 if __name__ == "__main__":
     import os
     import uvicorn
+
     port = int(os.environ.get("AIZEX_PORT", "8000"))
     uvicorn.run(app, host="0.0.0.0", port=port)

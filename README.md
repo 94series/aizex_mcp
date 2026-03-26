@@ -1,7 +1,7 @@
 # Aizex MCP
 
 通过 Playwright 浏览器自动化控制 Aizex 号池（ChatGPT/Claude 共享账号平台），
-以 MCP (Model Context Protocol) 协议暴露为工具，让 AI 助手（如 nanobot）能调用高级模型。
+以 MCP (Model Context Protocol) 协议暴露为工具，让 agent 能操控aizex界面获取高级模型的回复，也可以写脚本批量自动生成内容。
 
 ## 架构概览
 
@@ -91,6 +91,31 @@ Mac (本机)                          VPS (远程)
 
 ## 最新功能更新
 
+### 0. 教材批量生成系统（新增）
+- **功能**：基于 batch 系统的教材自动生成工具
+- **组件**：
+  - `textbook/prepare.py`：读取 config.yaml，生成 job.json 和课程提示词
+  - `textbook/run.sh`：一键运行脚本（自动 prepare + batch run）
+  - `textbook/chapters/`：参考教材内容目录
+  - `textbook/runs/`：运行配置目录
+  - `textbook/output/`：生成结果目录
+- **特点**：
+  - 多轮共享会话：每 N 轮自动开新会话，上传参考文件
+  - 支持 system_prompt + 每课 prompt 的组合
+  - 自动检测错误回复（请求过于频繁、登录态异常等）
+  - 读回验证：生成 job.json 后立即验证关键字段
+- **使用示例**：
+  ```bash
+  # 一键运行教材生成
+  ./textbook/run.sh textbook/runs/calculus_v1
+  
+  # 续跑失败的任务
+  ./textbook/run.sh textbook/runs/calculus_v1 resume
+  
+  # 手动运行 prepare
+  python3 textbook/prepare.py textbook/runs/calculus_v1
+  ```
+
 ### 1. SessionStore 重构
 - **问题**：Settings类同时管理静态配置和运行时状态，违反单一职责原则
 - **解决方案**：新建`SessionStore`类专门管理运行时状态
@@ -168,6 +193,34 @@ Mac (本机)                          VPS (远程)
   
   # 停止所有实例
   ./aizex-multi.sh stop
+  ```
+
+### 10. 多 slot 批处理支持与附件丢失修复
+- **问题**：多 slot 并行处理时，上传的附件在发送消息前被不必要的导航冲掉
+- **根因分析**：
+  1. **域名判断不完整**：SessionStore 只识别 `*.memofun.net`，不识别 `*.aizex.net` 域名
+  2. **目录路径重复追加**：`Settings.ensure_directories()` 非幂等，多次调用重复追加 `-instance_id` 后缀
+  3. **导航误判**：进入 `*.aizex.net` 域名时被误判为错误页面，触发不必要的重新导航
+- **解决方案**：
+  1. **扩展域名支持**：修改 `SessionStore._is_supported_chat_host()` 同时支持 `*.memofun.net` 和 `*.aizex.net`
+  2. **幂等目录创建**：修改 `Settings.ensure_directories()` 使用 `_ensure_instance_suffix()` helper 确保路径只追加一次后缀
+  3. **优化 URL 更新**：recovery 成功后同时更新内存中的 active base URL 和磁盘文件
+  4. **添加导航诊断日志**：在 `ensure_ready_page()` 中添加详细日志，便于问题诊断
+- **批处理框架**：
+  - **SlotPool** (`src/batch/engine.py`)：管理多个独立的 AizexService 实例
+  - **JobRunner** (`src/batch/runner.py`)：读取 job 配置，分发任务到多个 slot 并行执行
+  - **任务历史** (`src/batch/history.py`)：JSON Lines 格式记录任务执行历史
+  - **CLI 接口** (`src/batch/__main__.py`)：支持 run、status、resume、create 命令
+- **使用示例**：
+  ```bash
+  # 创建批处理任务配置
+  python -m src.batch create --name my_job --files file1.txt file2.txt --slots 3
+  
+  # 运行批处理任务
+  python -m src.batch run job_my_job.json
+  
+  # 查看任务状态
+  python -m src.batch status job_my_job.json
   ```
 
 ## 关键技术决策
@@ -250,6 +303,37 @@ make run            # 启动 MCP 服务器（开发模式）
   }
 }
 ```
+### IDE中mcp的配置
+{
+	"mcpServers": {
+		"aizex-mcp": {
+			"command": "python3",
+			"args": [
+				"run_stdio.py"
+			],
+			"cwd": "/Users/csbot/aizex_mcp",
+			"alwaysAllow": [
+				"aizex_health",
+				"aizex_list_models",
+				"aizex_list_conversations",
+				"aizex_select_model",
+				"aizex_new_chat",
+				"aizex_send_message",
+				"aizex_wait_and_get",
+				"aizex_check_downloads",
+				"aizex_upload_file",
+				"aizex_get_last_response",
+				"aizex_is_generating",
+				"aizex_select_conversation",
+				"aizex_download_file",
+				"aizex_refresh_page",
+				"aizex_recover_session"
+			],
+			"timeout": 300
+		}
+	}
+}
+
 
 ## 开发指南
 
@@ -267,10 +351,22 @@ aizex_mcp/
 │   ├── mcp_server/        # MCP 服务层
 │   │   ├── server.py      # FastMCP 服务端
 │   │   └── schemas.py     # 数据模型
-│   └── core/              # 核心层
-│       ├── settings.py    # 配置管理
-│       ├── session_store.py # 运行时状态管理
-│       └── errors.py      # 错误处理
+│   ├── core/              # 核心层
+│   │   ├── settings.py    # 配置管理
+│   │   ├── session_store.py # 运行时状态管理
+│   │   └── errors.py      # 错误处理
+│   └── batch/             # 批处理层（新增）
+│       ├── __init__.py
+│       ├── engine.py      # SlotPool：管理多个 AizexService 实例
+│       ├── runner.py      # JobRunner：任务分发和执行
+│       ├── history.py     # 任务历史记录（JSON Lines 格式）
+│       └── __main__.py    # CLI 接口
+├── textbook/              # 教材批量生成系统（新增）
+│   ├── prepare.py         # 配置解析和 job.json 生成
+│   ├── run.sh             # 一键运行脚本
+│   ├── chapters/          # 参考教材内容
+│   ├── runs/              # 运行配置
+│   └── output/            # 生成结果
 ├── config/
 │   └── selectors/
 │       └── aizex.yaml     # CSS 选择器配置
@@ -278,6 +374,7 @@ aizex_mcp/
 ├── .env.example          # 环境变量示例
 ├── aizex.sh              # 单实例控制脚本
 ├── aizex-multi.sh        # 多实例控制脚本
+├── job_example.json      # 批处理任务配置示例
 ├── Makefile              # 构建脚本
 └── pyproject.toml        # 项目配置
 ```
@@ -293,6 +390,7 @@ pytest tests/test_mcp_tools.py -xvs
 # 测试模型列表功能
 pytest tests/test_mcp_tools.py::test_aizex_list_models_tool -xvs
 ```
+### 通过inspector直接测试
 
 ### 代码质量
 ```bash
@@ -334,6 +432,195 @@ make type-check
 ./aizex.sh log      # 查看服务日志
 tail -f aizex.log   # 实时查看日志
 ```
+
+## AizexService 完整方法清单和调用顺序约束
+
+### 方法清单
+
+| 方法 | 参数 | 返回值 | 用途 |
+|------|------|--------|------|
+| `startup()` | 无 | 无 | 启动服务：启动浏览器 → 注入cookies → 导航 → 登录检查 → 备用recovery |
+| `shutdown()` | 无 | 无 | 关闭服务：停止浏览器引擎 |
+| `ensure_ready_page()` | 无 | `Page` | 确保页面就绪：检查URL → 检查登录 → 自动recovery |
+| `health()` | 无 | `HealthResult` | 健康检查：返回状态/URL/uptime |
+| `new_chat()` | 无 | `ActionResult` | 新建对话 |
+| `list_models()` | 无 | `ModelListResult` | 列出可用模型 |
+| `select_model(model_name)` | `str` | `ActionResult` | 选择模型 |
+| `send_message(text)` | `str` | `ActionResult` | 发送消息 |
+| `is_generating(use_text_fallback)` | `bool` | `GeneratingResult` | 检查是否正在生成 |
+| `get_last_response()` | 无 | `ResponseResult` | 获取最后一条回复 |
+| `wait_and_get(timeout_sec)` | `int` | `ResponseResult` | 等待生成完成并获取回复 |
+| `list_conversations()` | 无 | `ConversationListResult` | 列出对话列表 |
+| `select_conversation(conversation_id, title)` | `str, str` | `ActionResult` | 选择对话 |
+| `upload_file(file_path)` | `str` | `UploadResult` | 上传文件 |
+| `check_downloads(scan_all)` | `bool` | `CheckDownloadsResult` | 检查可下载文件 |
+| `download_file(index)` | `int` | `DownloadActionResult` | 下载指定文件 |
+| `download_all()` | 无 | `DownloadActionResult` | 下载所有文件 |
+| `download_multiple(indices)` | `list` | `DownloadActionResult` | 下载多个文件 |
+| `refresh_page()` | 无 | `ActionResult` | 刷新页面 |
+| `recover_session(timeout_sec)` | `int` | `RecoveryResult` | 恢复session |
+| `check_credits(force_refresh)` | `bool` | `dict` | 查询积分余额 |
+
+### 调用顺序约束
+
+```
+startup()                              # 必须首先调用
+  ↓
+new_chat() → select_model()            # 建议顺序（Claude对话禁止中途切模型）
+  ↓
+send_message()                         # 发送消息
+  ↓
+wait_and_get()                         # 等待回复（内部自动轮询）
+  ↓
+[可选] upload_file() / check_downloads() / download_file()
+  ↓
+shutdown()                             # 最后调用
+```
+
+**关键约束**：
+1. `startup()` → `new_chat()` → `send_message()` 是标准链路
+2. Claude 对话**禁止**在已有消息后切模型（会导致session失效）
+3. `wait_and_get()` 内部使用短锁轮询，不会阻塞其他操作的lock获取
+4. `upload_file()` 必须在 `send_message()` 之前调用
+5. `recover_session()` 成功后需重新 `new_chat()` 开始新对话
+
+## 认证和会话生命周期
+
+### Cookies 来源
+
+1. **启动时注入**：`startup()` 从 `.last_cookies.json` 读取并注入到浏览器context
+2. **Recovery 时获取**：`recover_session()` 完成 pool re-entry 后，从新context提取全量cookies并保存到 `.last_cookies.json`
+3. **持久化文件**：`.last_cookies` 或 `.last_cookies.{instance_id}.json`（多实例隔离）
+
+### Cookies 过期场景
+
+| 场景 | 原因 | 检测方式 |
+|------|------|----------|
+| 其他用户登录同一号池 | Aizex号池session被踢 | PageSentinel检测"其他地方登录"等关键词 |
+| Authing session过期 | Authing SSO登录态过期 | 登录检查失败 |
+| 浏览器被强杀 | Ctrl+C或kill -9 | 重启后inject的cookies可能失效 |
+| Cloudflare challenge | Cloudflare验证拦截 | 页面URL跳转到challenge页 |
+
+### Recovery 流程
+
+`recover_session()` 的完整流程：
+
+```
+1. 启动临时非headless浏览器（独立profile: /tmp/aizex-recovery-profile-{instance_id}）
+2. 导航到 https://aizex.net/plusPool
+3. 如果需要登录 → 点击"登录/注册" → Authing认证 → 验证pool可访问
+4. 如果已有Authing session → 直接验证pool可访问
+5. 切换到高级号池（如果有）
+6. 采集积分信息（顺路）
+7. 点击指定pool卡片（pool_index）
+8. 等待新tab打开 → 提取新URL
+9. 返回 RecoveryResult（包含 new_base_url, cookies, browser_context, credits）
+10. 主服务调用 engine.adopt_context() 接管新浏览器
+11. 更新 settings.base_url 和 session_store
+12. 保存cookies到 .last_cookies.json
+```
+
+**注意**：Recovery 使用独立的浏览器profile，不复用主浏览器的profile，避免SingletonLock冲突。
+
+### Session 失效的触发条件
+
+1. **响应中检测到关键词**：`check_and_recover_response()` 检查回复文本是否包含"其他地方登录"、"号池重进"等
+2. **PageSentinel pre_check 检测**：每次 `run_locked()` 操作前，PageSentinel 检查页面是否有session kicked弹窗
+3. **手动触发**：用户调用 `aizex_recover_session` 工具
+
+### 手动输入密码
+
+系统**不支持**在运行时手动输入密码。认证凭据必须在 `.env` 中预先配置：
+```bash
+AIZEX_USERNAME=your_username
+AIZEX_PASSWORD=your_password
+```
+
+## 所有错误状态和对应的恢复路径
+
+| 错误状态 | 触发条件 | 恢复方法 | 自动/手动 |
+|----------|----------|----------|-----------|
+| `SESSION_KICKED` | 响应含"其他地方登录"等关键词；PageSentinel检测到踢出弹窗 | 调用 `aizex_recover_session` | 手动（需用户确认） |
+| `LOGIN_REQUIRED` | Authing登录态过期；启动时检测未登录 | 调用 `aizex_recover_session`（recovery会走完整登录流程） | 手动 |
+| `CLOUDFLARE_BLOCKED` | PageSentinel检测到challenge页 | 调用 `aizex_recover_session`（非headless浏览器可绕过） | 手动 |
+| `PAGE_NAVIGATION_LOST` | 页面URL离开Aizex域名；about:blank | 调用 `aizex_refresh_page` 或等待自动recovery | 自动（run_locked内） |
+| `SELECTOR_NOT_FOUND` | 页面结构变化导致CSS选择器失效 | 调用 `aizex_refresh_page`；检查selectors配置 | 手动 |
+| `SEND_COOLDOWN` | 发送间隔小于3秒 | 等待3秒后重试 | 自动（服务端强制） |
+| `TIMEOUT` | `wait_and_get` 超时（默认900秒） | 调用 `aizex_refresh_page`；检查AI是否卡住 | 手动 |
+| `ATTACHMENT_LIMIT` | 附件数量超过上限 | 减少附件数量 | 手动 |
+| `GENERATION_ERROR` | AI生成过程中出错 | 调用 `aizex_refresh_page`；重新发送消息 | 手动 |
+| `FILE_NOT_FOUND` | 上传/下载文件路径不存在 | 检查文件路径 | 手动 |
+| `SingletonLock` | 多个浏览器实例共用同一profile | 使用不同的 `instance_id` 隔离 | 配置层面 |
+
+### 自动 Recovery 触发条件
+
+在 `run_locked()` 内部，以下情况会自动触发 `_auto_recover_in_place()`：
+
+1. **ensure_ready_page()**：导航后发现未登录，或URL不在Aizex域名
+2. **PageSentinel pre_check**：检测到needs_recovery（SESSION_KICKED、CLOUDFLARE_BLOCKED）
+3. **简单导航失败**：尝试导航后仍然不健康
+
+**冷却限制**：自动recovery有5分钟冷却期，防止频繁触发。
+
+## SlotPool 和单实例 MCP 的关系
+
+### 架构关系
+
+```
+┌─────────────────────────────────────────────────────────────┐
+│                      MCP Server (单实例)                     │
+│                      instance_id="0"                         │
+│                      pool_index=0                            │
+│                      profile: /srv/aizex/profile             │
+└─────────────────────────────────────────────────────────────┘
+                              ↓ 完全独立
+┌─────────────────────────────────────────────────────────────┐
+│                      SlotPool (批处理)                        │
+│  ┌─────────────┐  ┌─────────────┐  ┌─────────────┐         │
+│  │  Slot 0     │  │  Slot 1     │  │  Slot 2     │         │
+│  │ instance_id │  │ instance_id │  │ instance_id │         │
+│  │ = "batch_0" │  │ = "1"       │  │ = "2"       │         │
+│  │ pool_index= │  │ pool_index= │  │ pool_index= │         │
+│  │     0       │  │     1       │  │     2       │         │
+│  │ profile:    │  │ profile:    │  │ profile:    │         │
+│  │ /srv/aizex/ │  │ /srv/aizex/ │  │ /srv/aizex/ │         │
+│  │ profile-    │  │ profile-1   │  │ profile-2   │         │
+│  │ batch_0     │  │             │  │             │         │
+│  └─────────────┘  └─────────────┘  └─────────────┘         │
+└─────────────────────────────────────────────────────────────┘
+```
+
+### 隔离机制
+
+| 资源 | MCP Server | SlotPool Slot 0 | SlotPool Slot 1 |
+|------|------------|-----------------|-----------------|
+| instance_id | "0" | "batch_0" | "1" |
+| Browser profile | `/srv/aizex/profile` | `/srv/aizex/profile-batch_0` | `/srv/aizex/profile-1` |
+| Cookies | `.last_cookies.json` | `.last_cookies.batch_0.json` | `.last_cookies.1.json` |
+| Chat URL | `.last_chat_url` | `.last_chat_url.batch_0` | `.last_chat_url.1` |
+| Downloads | `/srv/aizex/downloads` | `/srv/aizex/downloads-batch_0` | `/srv/aizex/downloads-1` |
+| Artifacts | `/srv/aizex/artifacts` | `/srv/aizex/artifacts-batch_0` | `/srv/aizex/artifacts-1` |
+
+### 是否会冲突
+
+**不会冲突**，因为：
+
+1. **浏览器profile隔离**：每个instance_id使用不同的Chromium profile目录，避免SingletonLock冲突
+2. **Cookies隔离**：每个instance_id使用不同的cookies文件，不会互相覆盖
+3. **SessionStore隔离**：每个instance_id维护独立的活跃URL
+4. **Pool选择**：每个slot可以指定不同的pool_index，进入不同的号池
+
+### 共享的资源
+
+1. **代码和配置**：所有实例共享同一份代码和 `.env` 配置（但通过环境变量可以覆盖）
+2. **Aizex账号**：所有实例使用同一个Aizex账号登录（通过Authing SSO）
+3. **号池**：不同slot可以进入不同pool_index的号池，也可以进入同一个（但会被Aizex踢出）
+
+### 注意事项
+
+1. **不要让多个实例进入同一个pool卡片**：会被Aizex检测为并发登录，导致session被踢
+2. **MCP Server 运行时可以同时跑 SlotPool**：因为使用不同的instance_id，完全隔离
+3. **Ctrl+C 强杀的影响**：只会影响被强杀的实例，其他实例不受影响
 
 ## 贡献指南
 

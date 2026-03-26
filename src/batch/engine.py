@@ -58,30 +58,91 @@ class SlotPool:
         engine = BrowserEngine(settings, state)
         auth = LoginManager(settings, state, selectors)
         actions = BrowserActions(engine, selectors, state)
-        return AizexService(settings, selectors, engine, auth, actions, state)
+        service = AizexService(settings, selectors, engine, auth, actions, state)
+        
+        # 添加 slot_id 属性用于日志诊断
+        service.slot_id = slot_id
+        return service
 
     async def start(self) -> None:
-        """依次启动所有 slot（每个会弹出浏览器窗口并进入号池）。"""
+        """依次启动所有 slot。单个 slot 失败时用现有恢复工具重试，仍失败则跳过。"""
         for slot_id, pool_idx in enumerate(self.pool_indices):
             logger.info(f"SlotPool: starting slot {slot_id} → pool #{pool_idx}")
+            
             service = self._make_service(slot_id, pool_idx)
-            await service.startup()
+            success = False
 
-            if not service._session_valid:
-                raise RuntimeError(
-                    f"Slot {slot_id} 启动失败：无法进入号池 #{pool_idx}"
-                )
+            # 第 1 次：正常 startup（内部已包含一次 auto_recover）
+            try:
+                await service.startup()
+                if service._session_valid:
+                    success = True
+            except Exception as e:
+                logger.warning(f"SlotPool: slot {slot_id} startup exception: {e}")
 
-            self._services[slot_id] = service
-            logger.info(f"SlotPool: slot {slot_id} ready")
+            # 第 2 次：用 recover_session 重新进入号池
+            if not success:
+                logger.info(f"SlotPool: slot {slot_id} retrying via recover_session...")
+                await asyncio.sleep(5)
+                try:
+                    result = await service.recover_session(timeout_sec=120)
+                    if result.success and service._session_valid:
+                        success = True
+                        logger.info(f"SlotPool: slot {slot_id} recovered via recover_session")
+                except Exception as e:
+                    logger.warning(f"SlotPool: slot {slot_id} recover_session failed: {e}")
 
-            # 两个 slot 之间等一下，避免同时弹浏览器
+            # 第 3 次：关掉浏览器，重建 service，重新 startup
+            if not success:
+                logger.info(f"SlotPool: slot {slot_id} retrying with fresh browser...")
+                try:
+                    await service.shutdown()
+                except Exception:
+                    pass
+                await asyncio.sleep(5)
+
+                service = self._make_service(slot_id, pool_idx)
+                try:
+                    await service.startup()
+                    if service._session_valid:
+                        success = True
+                        logger.info(f"SlotPool: slot {slot_id} recovered via fresh startup")
+                except Exception as e:
+                    logger.warning(f"SlotPool: slot {slot_id} fresh startup failed: {e}")
+
+            if success:
+                self._services[slot_id] = service
+                logger.info(f"SlotPool: slot {slot_id} ready")
+            else:
+                logger.warning(f"SlotPool: slot {slot_id} (pool #{pool_idx}) 全部重试失败，跳过")
+                try:
+                    await service.shutdown()
+                except Exception:
+                    pass
+
+            # 两个 slot 之间等一下
             if slot_id < self.num_slots - 1:
                 await asyncio.sleep(5)
+
+        if not self._services:
+            raise RuntimeError("所有 Slot 都启动失败")
+
+        actual = len(self._services)
+        if actual < self.num_slots:
+            logger.warning(
+                f"SlotPool: {actual}/{self.num_slots} slots ready "
+                f"(跳过了 {self.num_slots - actual} 个)"
+            )
+        else:
+            logger.info(f"SlotPool: all {actual} slots ready")
 
     def get(self, slot_id: int) -> AizexService:
         """获取指定 slot 的 service。"""
         return self._services[slot_id]
+
+    def active_slot_ids(self) -> List[int]:
+        """返回已成功启动的 slot ID 列表。"""
+        return sorted(self._services.keys())
 
     async def stop(self) -> None:
         """停止所有 slot。"""
