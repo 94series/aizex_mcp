@@ -12,8 +12,8 @@
 # ============================================
 
 AIZEX_DIR="$HOME/aizex_mcp"
-LOG_FILE="$AIZEX_DIR/aizex.log"
-PID_FILE="$AIZEX_DIR/aizex.pid"
+LOG_FILE="$AIZEX_DIR/runtime/aizex.log"
+PID_FILE="$AIZEX_DIR/runtime/aizex.pid"
 TUNNEL_PID_FILE="$AIZEX_DIR/tunnel.pid"
 TUNNEL_LOG_FILE="$AIZEX_DIR/tunnel.log"
 

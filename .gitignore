@@ -49,4 +49,12 @@ aizex_instance_*.pid
 # 批处理产物
 batch_output/
 job_*.json
-!job_example.json
+!job_example.jsonruntime/
+*.log
+*.pid
+.coverage
+.pytest_cache/
+.ruff_cache/
+.DS_Store
+repomix-output.xml
+batch_output/

@@ -135,7 +135,7 @@ def main():
 
     # run
     p_run = subparsers.add_parser("run", help="执行 job")
-    p_run.add_argument("job", help="Job JSON 文件路径")
+    p_run.add_argument("job", help="Job 配置文件路径（JSON 或 YAML）")
     p_run.add_argument("--resume", action="store_true", help="跳过已成功的任务")
     p_run.add_argument(
         "--auto-resume", action="store_true", help="自动重试失败任务（最多 N 轮）"

@@ -6,10 +6,12 @@
 import asyncio
 import json
 import logging
+import os
 import time
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import datetime
 from pathlib import Path
+from typing import List, Optional
 
 from src.batch.engine import SlotPool
 from src.batch.history import History, TaskRecord
@@ -25,28 +27,91 @@ logger = logging.getLogger(__name__)
 
 
 @dataclass
+class TaskItem:
+    """单个批处理任务。每个任务可以有独立的 files/prompt/model/output_dir。"""
+
+    files: List[str] = field(default_factory=list)
+    prompt: str = ""
+    model: str = ""
+    output_dir: str = ""
+    output_name: str = ""
+
+    @property
+    def display_name(self) -> str:
+        """用于日志显示和 history 记录的任务标识名。"""
+        if self.output_name:
+            return self.output_name
+        if self.files:
+            return Path(self.files[0]).stem
+        return f"prompt_{hash(self.prompt) % 10000}"
+
+    @property
+    def primary_file(self) -> str:
+        """第一个文件路径（兼容旧逻辑）。"""
+        return self.files[0] if self.files else ""
+
+    @property
+    def file_count(self) -> int:
+        """文件数量。"""
+        return len(self.files)
+
+
+@dataclass
 class JobConfig:
     """Job 配置。"""
 
     name: str = "untitled"
-    model: str = ""  # 模型名（留空则用号池默认模型）
-    prompt: str = ""  # 提示词（{file} 会被替换为文件名）
-    files: list[str] = None  # 文件路径列表
-    slots: int = 1  # 并发 slot 数
-    pools: list[int] = None  # 号池编号列表
-    output_dir: str = ""  # 输出目录
-    timeout_sec: int = 300  # 单任务超时（秒）
-    recipe: str = "upload_and_process"  # recipe 名称
+    model: str = ""
+    prompt: str = ""
+    files: list[str] = None
+    slots: int = 1
+    pools: list[int] = None
+    output_dir: str = ""
+    timeout_sec: int = 300
+    recipe: str = "upload_and_process"
+    # ── 阶段一新增 ──
+    tasks: List[TaskItem] = field(default_factory=list)
+    defaults: dict = field(default_factory=dict)
+    # ── 阶段二新增（先占位，使用默认值，阶段二再实际使用） ──
+    turns_per_session: int = 10
+    max_uploads_per_session: int = 20
+    # ── 阶段三新增（先占位） ──
+    tasks_per_turn: int = 1
 
     @classmethod
     def from_file(cls, path: str) -> "JobConfig":
+        """从 JSON 或 YAML 文件加载配置。支持新格式（tasks）和旧格式（files）。"""
         with open(path, encoding="utf-8") as f:
-            data = json.load(f)
+            content = f.read()
+
+        # 根据扩展名判断格式
+        if path.endswith((".yaml", ".yml")):
+            try:
+                import yaml
+            except ImportError:
+                raise ImportError("YAML 配置需要 pyyaml：pip install pyyaml")
+            data = yaml.safe_load(content)
+        else:
+            data = json.loads(content)
+
         config = cls()
-        for key, value in data.items():
-            if hasattr(config, key):
-                setattr(config, key, value)
-        # 默认值处理
+
+        # ── 解析基础字段（两种格式通用） ──
+        for key in (
+            "name",
+            "model",
+            "prompt",
+            "files",
+            "slots",
+            "pools",
+            "output_dir",
+            "timeout_sec",
+            "recipe",
+        ):
+            if key in data:
+                setattr(config, key, data[key])
+
+        # ── 默认值处理 ──
         if config.files is None:
             config.files = []
         if config.pools is None:
@@ -54,6 +119,88 @@ class JobConfig:
         if not config.output_dir:
             timestamp = datetime.now().strftime("%Y%m%d_%H%M%S")
             config.output_dir = f"batch_output/{config.name}_{timestamp}"
+        config.output_dir = os.path.expanduser(config.output_dir)
+
+        # ── 解析 defaults ──
+        defaults = data.get("defaults", {})
+        config.defaults = defaults
+
+        # ── 解析会话/轮次控制参数（阶段二/三使用，先解析好） ──
+        config.turns_per_session = int(
+            defaults.get("turns_per_session", data.get("turns_per_session", 10))
+        )
+        config.max_uploads_per_session = int(
+            defaults.get(
+                "max_uploads_per_session", data.get("max_uploads_per_session", 20)
+            )
+        )
+        config.tasks_per_turn = int(
+            defaults.get("tasks_per_turn", data.get("tasks_per_turn", 1))
+        )
+
+        # ── 解析 tasks 模式（新格式） ──
+        raw_tasks = data.get("tasks")
+
+        if raw_tasks:
+            # 确定各字段的默认值来源（defaults > config 顶层）
+            default_prompt = defaults.get("prompt", config.prompt)
+            default_model = defaults.get("model", config.model)
+            default_output_dir = os.path.expanduser(
+                defaults.get("output_dir", config.output_dir)
+            )
+
+            # 用 defaults 回填 config 顶层
+            if not config.model and defaults.get("model"):
+                config.model = defaults["model"]
+            if not config.prompt and defaults.get("prompt"):
+                config.prompt = defaults["prompt"]
+            if defaults.get("output_dir"):
+                config.output_dir = os.path.expanduser(defaults["output_dir"])
+
+            tasks = []
+            for t in raw_tasks:
+                if isinstance(t, str):
+                    tasks.append(
+                        TaskItem(
+                            files=[os.path.expanduser(t)] if t else [],
+                            prompt=default_prompt,
+                            model=default_model,
+                            output_dir=default_output_dir,
+                        )
+                    )
+                elif isinstance(t, dict):
+                    files = []
+                    if "file" in t:
+                        files = [t["file"]]
+                    elif "files" in t:
+                        files = list(t["files"])
+                    files = [os.path.expanduser(f) for f in files if f]
+
+                    tasks.append(
+                        TaskItem(
+                            files=files,
+                            prompt=t.get("prompt", default_prompt),
+                            model=t.get("model", default_model),
+                            output_dir=os.path.expanduser(
+                                t.get("output_dir", default_output_dir)
+                            ),
+                            output_name=t.get("output_name", ""),
+                        )
+                    )
+            config.tasks = tasks
+
+        else:
+            # 旧格式：全局 files + prompt → 统一转换为 tasks
+            config.tasks = [
+                TaskItem(
+                    files=[f] if f else [],
+                    prompt=config.prompt,
+                    model=config.model,
+                    output_dir=config.output_dir,
+                )
+                for f in config.files
+            ]
+
         return config
 
 
@@ -64,88 +211,98 @@ class JobConfig:
 # ═══════════════════════════════════════════════════════════
 
 
-async def recipe_upload_and_process(service, file_path, prompt, config, history):
-    """Recipe：上传文件 + 发送提示词 + 等待回复 + 下载附件。"""
+async def recipe_upload_and_process(
+    service, task, prompt, config, history, *, skip_setup=False
+):
+    """Recipe：上传文件 + 发送提示词 + 等待回复 + 检测下载/保存回复。
+
+    Args:
+        task: TaskItem 对象
+        prompt: 已经过占位符替换的最终提示词
+        skip_setup: 若 True 则跳过 new_chat + select_model（由 _worker 管理会话时使用）
+    """
+    task_model = task.model or config.model
+    task_output_dir = task.output_dir or config.output_dir
+    save_name = task.output_name or task.display_name
+
     record = TaskRecord(
-        file=file_path,
+        file=task.display_name,
         prompt=prompt[:200],
-        model=config.model,
+        model=task_model,
         started_at=datetime.now().isoformat(),
     )
     task_start = time.time()
 
-    # 获取 slot_id（如果 service 有 slot_id 属性）
     slot_id = getattr(service, "slot_id", -1)
     logger.info(
-        f"[Slot {slot_id}] Recipe started for file: {file_path or '(no file)'} at {task_start:.3f}"
+        f"[Slot {slot_id}] Recipe started for task: {task.display_name} "
+        f"(files={task.file_count}) at {task_start:.3f}"
     )
 
     try:
-        # 1. 建立会话（new_chat + select_model）
-        ok, err = await setup_session(service, config, slot_id=slot_id)
-        if not ok:
-            record.status = "failed"
-            record.error = err
-            logger.warning(f"[Slot {slot_id}] setup_session failed: {err}")
-            return record
+        # 1. 建立会话 — skip_setup=True 时由 _worker 已建好
+        if not skip_setup:
+            ok, err = await setup_session(
+                service, config, slot_id=slot_id, model=task_model
+            )
+            if not ok:
+                record.status = "failed"
+                record.error = err
+                logger.warning(f"[Slot {slot_id}] setup_session failed: {err}")
+                return record
 
-        # 3. 上传文件（如果有）- 带重试和验证
-        if file_path:
+        # 2. 上传所有文件（如果有）— 支持多文件，带重试和验证
+        for file_path in task.files:
+            if not file_path or not os.path.exists(file_path):
+                if file_path:
+                    logger.warning(f"[Slot {slot_id}] 文件不存在: {file_path}")
+                continue
+
             max_retries = 3
             upload_success = False
             upload_result = None
 
-            for attempt in range(max_retries):
+            for up_attempt in range(max_retries):
                 upload_start = time.time()
                 logger.info(
-                    f"[Slot {slot_id}] File upload attempt {attempt + 1}/{max_retries} at {upload_start:.3f}: {file_path}"
+                    f"[Slot {slot_id}] File upload attempt {up_attempt + 1}/{max_retries} "
+                    f"at {upload_start:.3f}: {file_path}"
                 )
 
                 try:
                     upload_result = await service.upload_file(file_path)
                     upload_end = time.time()
-                    upload_duration = upload_end - upload_start
 
                     logger.info(
-                        f"[Slot {slot_id}] Upload attempt {attempt + 1} completed at {upload_end:.3f}, duration: {upload_duration:.2f}s, success: {upload_result.success}"
+                        f"[Slot {slot_id}] Upload attempt {up_attempt + 1} completed "
+                        f"at {upload_end:.3f}, duration: {upload_end - upload_start:.2f}s, "
+                        f"success: {upload_result.success}"
                     )
 
                     if upload_result.success:
                         upload_success = True
-
-                        # 验证文件是否真的上传成功
-                        logger.debug(f"[Slot {slot_id}] Verifying file upload...")
-                        await asyncio.sleep(2)  # 给页面一些时间处理
-
-                        # 检查页面是否有文件已附加的指示
-                        # 这里可以添加更复杂的验证逻辑，比如检查页面元素
-                        # 暂时先假设成功
+                        await asyncio.sleep(2)
                         logger.info(
                             f"[Slot {slot_id}] File upload verified successfully"
                         )
                         break
                     else:
                         logger.warning(
-                            f"[Slot {slot_id}] Upload attempt {attempt + 1} failed: {upload_result.message}"
+                            f"[Slot {slot_id}] Upload attempt {up_attempt + 1} failed: "
+                            f"{upload_result.message}"
                         )
-
-                        # 如果是焦点竞争相关错误，等待更长时间再重试
                         if any(
-                            keyword in upload_result.message.lower()
-                            for keyword in ["timeout", "failed", "not found", "element"]
+                            kw in upload_result.message.lower()
+                            for kw in ["timeout", "failed", "not found", "element"]
                         ):
-                            wait_time = (attempt + 1) * 5  # 递增等待时间
-                            logger.info(
-                                f"[Slot {slot_id}] Waiting {wait_time}s before retry due to possible focus competition"
-                            )
+                            wait_time = (up_attempt + 1) * 5
                             await asyncio.sleep(wait_time)
                         else:
-                            await asyncio.sleep(2)  # 普通错误等待2秒
+                            await asyncio.sleep(2)
 
                 except Exception as e:
-                    upload_end = time.time()
                     logger.error(
-                        f"[Slot {slot_id}] Upload attempt {attempt + 1} exception: {e}"
+                        f"[Slot {slot_id}] Upload attempt {up_attempt + 1} exception: {e}"
                     )
                     await asyncio.sleep(3)
 
@@ -156,25 +313,23 @@ async def recipe_upload_and_process(service, file_path, prompt, config, history)
                     if upload_result
                     else "All upload attempts failed"
                 )
-                record.error = f"upload_file: {error_msg}"
+                record.error = f"upload_file: {error_msg} ({file_path})"
                 logger.warning(
-                    f"[Slot {slot_id}] File upload failed after {max_retries} attempts: {error_msg}"
+                    f"[Slot {slot_id}] File upload failed after {max_retries} attempts"
                 )
                 return record
 
-            logger.info(f"[Slot {slot_id}] File upload successful after verification")
-            await asyncio.sleep(2)  # 上传成功后等待页面稳定
+            logger.info(f"[Slot {slot_id}] File upload successful")
+            await asyncio.sleep(2)
 
-        # 4. 发送提示词（带限流重试）
+        # 3. 发送提示词（带限流重试）
         result = await resilient_send(service, prompt, slot_id=slot_id)
         if not result.success:
             record.status = "failed"
             record.error = f"send_message failed: {result.message}"
-            logger.warning(f"[Slot {slot_id}] resilient_send failed: {result.message}")
             return record
 
-        # 5. 等待回复（含超时恢复、错误内容恢复）
-        # ── 获取会话信息（供网络断开恢复用） ──
+        # 4. 等待回复
         conversation_id = await get_current_conversation_id(service)
         pre_send_snapshot = await snapshot_last_response(service)
         response = await resilient_wait_and_get(
@@ -187,111 +342,84 @@ async def recipe_upload_and_process(service, file_path, prompt, config, history)
         if not response.success:
             record.status = "failed"
             record.error = f"wait_and_get failed: {response.message}"
-            logger.warning(
-                f"[Slot {slot_id}] resilient_wait_and_get failed: {response.message}"
-            )
             return record
 
         response_text = response.text or ""
         record.response_length = len(response_text)
         record.response_preview = response_text[:300]
-        logger.debug(f"[Slot {slot_id}] Response preview: {response_text[:100]}...")
 
-        # 保存完整回复
-        file_stem = Path(file_path).stem if file_path else "no_file"
-        history.save_response(file_stem, response.text)
-        logger.debug(f"[Slot {slot_id}] Response saved to history")
+        # 5. 保存回复文本到 task 级别的 output_dir
+        history.save_response_to(task_output_dir, save_name, response_text)
 
-        # 6. 检查并下载文件
+        # 6. 检查并下载生成的文件
         try:
-            check_downloads_start = time.time()
-            logger.debug(
-                f"[Slot {slot_id}] Starting check_downloads at {check_downloads_start:.3f}"
-            )
             downloads = await service.check_downloads()
-            check_downloads_end = time.time()
-            logger.debug(
-                f"[Slot {slot_id}] check_downloads completed at {check_downloads_end:.3f}, duration: {check_downloads_end - check_downloads_start:.2f}s"
-            )
-
             if downloads.success and downloads.downloads:
                 logger.info(
                     f"[Slot {slot_id}] Found {len(downloads.downloads)} downloadable files"
                 )
-                download_start = time.time()
-                logger.debug(
-                    f"[Slot {slot_id}] Starting download_all at {download_start:.3f}"
-                )
                 dl_result = await service.download_all()
-                download_end = time.time()
-                logger.debug(
-                    f"[Slot {slot_id}] download_all completed at {download_end:.3f}, duration: {download_end - download_start:.2f}s"
-                )
-
                 if dl_result.success:
                     record.downloaded_files = [d.file_name for d in downloads.downloads]
                     logger.info(
-                        f"[Slot {slot_id}] Successfully downloaded {len(record.downloaded_files)} files"
+                        f"[Slot {slot_id}] Downloaded {len(record.downloaded_files)} files"
                     )
                 else:
                     logger.warning(
                         f"[Slot {slot_id}] download_all failed: {dl_result.message}"
                     )
-            else:
-                logger.debug(
-                    f"[Slot {slot_id}] No downloads available or check failed: success={downloads.success}"
-                )
         except Exception as e:
             logger.warning(f"[Slot {slot_id}] Download check failed: {e}")
 
         record.status = "success"
-        logger.info(f"[Slot {slot_id}] Recipe completed successfully")
 
     except Exception as e:
         record.status = "failed"
         record.error = str(e)
-        error_time = time.time()
-        logger.error(
-            f"[Slot {slot_id}] Task exception at {error_time:.3f} (task_start={task_start:.3f}): {e}"
-        )
+        logger.error(f"[Slot {slot_id}] Task exception: {e}")
 
     task_end = time.time()
     record.duration_sec = round(task_end - task_start, 1)
     record.finished_at = datetime.now().isoformat()
-
     logger.info(
         f"[Slot {slot_id}] Recipe finished: {record.status} in {record.duration_sec}s"
     )
     return record
 
 
-async def recipe_prompt_only(service, file_path, prompt, config, history):
+async def recipe_prompt_only(
+    service, task, prompt, config, history, *, skip_setup=False
+):
     """Recipe：只发送提示词（不上传文件）。用于批量提问。"""
+    task_model = task.model or config.model
+    task_output_dir = task.output_dir or config.output_dir
+    save_name = task.output_name or task.display_name
+
     record = TaskRecord(
-        file=file_path or "(no file)",
+        file=task.display_name,
         prompt=prompt[:200],
-        model=config.model,
+        model=task_model,
         started_at=datetime.now().isoformat(),
     )
     task_start = time.time()
 
     try:
-        # 1. 建立会话
-        ok, err = await setup_session(service, config)
-        if not ok:
-            record.status = "failed"
-            record.error = err
-            return record
+        # 1. 建立会话 — skip_setup=True 时由 _worker 已建好
+        if not skip_setup:
+            ok, err = await setup_session(service, config, model=task_model)
+            if not ok:
+                record.status = "failed"
+                record.error = err
+                return record
 
-        # 2. 发送提示词（带限流重试）
+        # 2. 发送提示词
         result = await resilient_send(service, prompt)
         if not result.success:
             record.status = "failed"
             record.error = f"send_message failed: {result.message}"
             return record
 
-        # 3. 等待回复（含超时恢复、错误内容恢复）
-        # ── 获取会话信息（供网络断开恢复用） ──
+        # 3. 等待回复
         conversation_id = await get_current_conversation_id(service)
         pre_send_snapshot = await snapshot_last_response(service)
         response = await resilient_wait_and_get(
@@ -309,7 +437,7 @@ async def recipe_prompt_only(service, file_path, prompt, config, history):
         record.status = "success"
         record.response_length = len(response_text)
         record.response_preview = response_text[:300]
-        history.save_response(f"prompt_{hash(prompt) % 10000}", response_text)
+        history.save_response_to(task_output_dir, save_name, response_text)
 
     except Exception as e:
         record.status = "failed"
@@ -325,7 +453,7 @@ async def recipe_prompt_only(service, file_path, prompt, config, history):
 _textbook_meta_cache = {}  # slot_id -> meta dict
 
 
-async def recipe_textbook(service, file_path, prompt, config, history):
+async def recipe_textbook(service, task, prompt, config, history):
     """Recipe：教材课程生成（带完整错误恢复）。
 
     每 N 轮自动开新会话、上传参考文件。同一会话内多课共享上下文。
@@ -336,6 +464,7 @@ async def recipe_textbook(service, file_path, prompt, config, history):
     - 上传失败 → 重开会话重试
     - wait_and_get 超时 → refresh_page + 再等一次
     """
+    file_path = task.primary_file  # 兼容：从 TaskItem 提取，下面旧逻辑不变
     record = TaskRecord(
         file=file_path,
         prompt=f"({Path(file_path).name})",
@@ -516,19 +645,19 @@ class JobRunner:
                 f"未知的 recipe: {config.recipe}，可用: {list(RECIPES.keys())}"
             )
 
-        # 确定待处理文件
+        # 确定待处理任务
         completed = self.history.completed_files() if resume else set()
-        pending_files = [f for f in config.files if f not in completed]
+        pending_tasks = [t for t in config.tasks if t.display_name not in completed]
 
-        if not pending_files:
+        if not pending_tasks:
             print("没有待处理的任务。")
             return self.history.summary()
 
         # 如果剩余任务数少于 slot 数，自动缩减避免开多余浏览器
-        actual_slots = min(config.slots, len(pending_files))
+        actual_slots = min(config.slots, len(pending_tasks))
         if actual_slots < config.slots:
             print(
-                f"  ℹ️  剩余 {len(pending_files)} 个任务，自动缩减为 {actual_slots} 个 slot"
+                f"  ℹ️  剩余 {len(pending_tasks)} 个任务，自动缩减为 {actual_slots} 个 slot"
             )
             config.slots = actual_slots
             config.pools = config.pools[:actual_slots]
@@ -537,7 +666,7 @@ class JobRunner:
         print(f"Job: {config.name}")
         print(f"Recipe: {config.recipe}")
         print(f"Model: {config.model or '(default)'}")
-        print(f"Files: {len(pending_files)} pending, {len(completed)} completed")
+        print(f"Tasks: {len(pending_tasks)} pending, {len(completed)} completed")
         print(f"Slots: {config.slots}, Pools: {config.pools}")
         print(f"Output: {config.output_dir}")
         print(f"{'=' * 60}\n")
@@ -554,8 +683,8 @@ class JobRunner:
             return {"error": str(e)}
 
         # 入队
-        for f in pending_files:
-            await self._queue.put((f, 0))  # (file_path, attempt) 格式
+        for t in pending_tasks:
+            await self._queue.put((t, 0))  # (TaskItem, attempt) 格式
 
         # 并发执行
         start_time = time.time()
@@ -640,24 +769,36 @@ class JobRunner:
                 )
                 break
 
-            # 统一解包
+            # 统一解包：item = (TaskItem, attempt)
             if isinstance(item, tuple):
-                file_path, attempt = item
+                first, attempt = item
             else:
-                file_path, attempt = item, 0
+                first, attempt = item, 0
+
+            # 兼容：如果意外收到字符串（防御性编程）
+            if isinstance(first, TaskItem):
+                task = first
+            else:
+                task = TaskItem(
+                    files=[first] if first else [],
+                    prompt=self.config.prompt,
+                    model=self.config.model,
+                    output_dir=self.config.output_dir,
+                )
 
             # 任务间隔保护
             elapsed = time.time() - last_task_end
             if elapsed < MIN_TASK_INTERVAL:
                 await asyncio.sleep(MIN_TASK_INTERVAL - elapsed)
 
-            # 构造提示词（{file} 替换为文件名）
-            file_name = Path(file_path).name if file_path else ""
-            prompt = self.config.prompt.replace("{file}", file_name)
+            # 构造提示词：使用 task 级别的 prompt
+            file_name = Path(task.primary_file).name if task.primary_file else ""
+            prompt = task.prompt.replace("{file}", file_name)
 
             task_start = time.time()
             logger.info(
-                f"[Slot {slot_id}] Task {task_count}: Processing '{file_name or '(no file)'}' at {task_start:.3f}"
+                f"[Slot {slot_id}] Task {task_count}: Processing '{task.display_name}' "
+                f"(files={task.file_count}) at {task_start:.3f}"
             )
 
             # 记录关键操作时间点
@@ -665,9 +806,20 @@ class JobRunner:
                 # 在调用 recipe_fn 之前记录状态
                 logger.debug(f"[Slot {slot_id}] Before recipe_fn call")
 
-                record = await recipe_fn(
-                    service, file_path, prompt, self.config, self.history
-                )
+                # textbook 有自己的会话管理，不传 skip_setup
+                if recipe_fn == recipe_textbook:
+                    record = await recipe_fn(
+                        service, task, prompt, self.config, self.history
+                    )
+                else:
+                    record = await recipe_fn(
+                        service,
+                        task,
+                        prompt,
+                        self.config,
+                        self.history,
+                        skip_setup=False,  # 阶段一：每个任务都新建会话
+                    )
                 record.slot_id = slot_id
 
                 # 记录 recipe_fn 完成时间
@@ -684,9 +836,9 @@ class JobRunner:
                 )
                 # 创建失败记录
                 record = TaskRecord(
-                    file=file_path,
+                    file=task.display_name,
                     prompt=prompt[:200],
-                    model=self.config.model,
+                    model=task.model or self.config.model,
                     started_at=datetime.fromtimestamp(task_start).isoformat(),
                     status="failed",
                     error=str(e),
@@ -728,7 +880,7 @@ class JobRunner:
                     f"({attempt + 1}/{MAX_TASK_RETRIES})"
                 )
                 await asyncio.sleep(retry_delay)
-                await self._queue.put((file_path, attempt + 1))
+                await self._queue.put((task, attempt + 1))
                 last_task_end = time.time()
                 continue
 
@@ -738,7 +890,7 @@ class JobRunner:
 
             status_icon = "✅" if record.status == "success" else "❌"
             print(
-                f"  {status_icon} [Slot {slot_id}] {file_name}: "
+                f"  {status_icon} [Slot {slot_id}] {task.display_name}: "
                 f"{record.status} ({record.duration_sec}s)"
             )
 
@@ -754,5 +906,6 @@ class JobRunner:
         out_dir = Path(self.config.output_dir)
         out_dir.mkdir(parents=True, exist_ok=True)
         config_dict = dataclasses.asdict(self.config)
+        config_dict.setdefault("defaults", {})
         with open(out_dir / "job_config.json", "w", encoding="utf-8") as f:
-            json.dump(config_dict, f, ensure_ascii=False, indent=2)
+            json.dump(config_dict, f, ensure_ascii=False, indent=2, default=str)

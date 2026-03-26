@@ -16,10 +16,11 @@ from typing import List, Optional
 @dataclass
 class TaskRecord:
     """一条任务执行记录。"""
+
     file: str = ""
     prompt: str = ""
     model: str = ""
-    status: str = "pending"     # pending | running | success | failed | skipped
+    status: str = "pending"  # pending | running | success | failed | skipped
     error: str = ""
     slot_id: int = -1
     response_length: int = 0
@@ -91,6 +92,20 @@ class History:
         responses_dir = self._dir / "responses"
         responses_dir.mkdir(exist_ok=True)
         # 用原文件名（去掉路径和扩展名）作为回复文件名
+        safe_name = file_stem.replace("/", "_").replace("\\", "_")
+        path = responses_dir / f"{safe_name}.md"
+        with open(path, "w", encoding="utf-8") as f:
+            f.write(text)
+        return str(path)
+
+    def save_response_to(self, output_dir: str, file_stem: str, text: str) -> str:
+        """保存完整回复文本到指定目录，返回保存路径。
+
+        与 save_response 的区别：save_response 始终存到 self._dir/responses/，
+        本方法存到任意指定的 output_dir/responses/。
+        """
+        responses_dir = Path(output_dir) / "responses"
+        responses_dir.mkdir(parents=True, exist_ok=True)
         safe_name = file_stem.replace("/", "_").replace("\\", "_")
         path = responses_dir / f"{safe_name}.md"
         with open(path, "w", encoding="utf-8") as f:

@@ -210,17 +210,24 @@ async def resilient_wait_and_get(
     return response
 
 
-async def setup_session(service, config, *, slot_id=-1):
+async def setup_session(service, config, *, slot_id=-1, model=None):
     """公共步骤：new_chat + select_model。
+
+    Args:
+        service: AizexService 实例
+        config: JobConfig
+        slot_id: 用于日志标识
+        model: 任务级别的模型名。若传入则优先于 config.model。
 
     Returns: (success: bool, error_msg: str)
     """
     result = await service.new_chat()
     if not result.success:
         return False, f"new_chat: {result.message}"
-    if config.model:
+    effective_model = model or config.model
+    if effective_model:
         await asyncio.sleep(1)
-        result = await service.select_model(config.model)
+        result = await service.select_model(effective_model)
         if not result.success:
             return False, f"select_model: {result.message}"
         await asyncio.sleep(1)
