@@ -759,6 +759,11 @@ class JobRunner:
 
         task_count = 0
         last_task_end = 0.0
+        # ── 会话生命周期状态 ──
+        session_uploads = 0  # 当前会话已上传的附件数
+        session_turns = 0  # 当前会话已执行的轮数
+        session_model = None  # 当前会话选择的模型
+        session_active = False  # 是否有活跃会话
         while True:
             try:
                 item = self._queue.get_nowait()
@@ -791,6 +796,60 @@ class JobRunner:
             if elapsed < MIN_TASK_INTERVAL:
                 await asyncio.sleep(MIN_TASK_INTERVAL - elapsed)
 
+            # ── 会话生命周期管理 ──
+            task_model = task.model or self.config.model
+            turn_file_count = task.file_count
+
+            need_new_session = (
+                not session_active
+                or session_turns >= self.config.turns_per_session
+                or (
+                    turn_file_count > 0
+                    and session_uploads + turn_file_count
+                    > self.config.max_uploads_per_session
+                )
+                or (task_model and task_model != session_model)
+            )
+
+            if need_new_session:
+                if session_active:
+                    logger.info(
+                        f"[Slot {slot_id}] 会话已满 "
+                        f"(turns={session_turns}/{self.config.turns_per_session}, "
+                        f"uploads={session_uploads}/{self.config.max_uploads_per_session})，"
+                        f"创建新会话"
+                    )
+                ok, err = await setup_session(
+                    service, self.config, slot_id=slot_id, model=task_model
+                )
+                if not ok:
+                    logger.warning(f"[Slot {slot_id}] setup_session failed: {err}")
+                    if attempt < MAX_TASK_RETRIES:
+                        await asyncio.sleep(30)
+                        await self._queue.put((task, attempt + 1))
+                        last_task_end = time.time()
+                        continue
+                    else:
+                        record = TaskRecord(
+                            file=task.display_name,
+                            prompt="",
+                            model=task_model,
+                            started_at=datetime.now().isoformat(),
+                            status="failed",
+                            error=f"setup_session: {err}",
+                            finished_at=datetime.now().isoformat(),
+                            slot_id=slot_id,
+                        )
+                        self.history.append(record)
+                        last_task_end = time.time()
+                        continue
+
+                session_uploads = 0
+                session_turns = 0
+                session_model = task_model
+                session_active = True
+                logger.info(f"[Slot {slot_id}] 新会话已建立, model={session_model}")
+
             # 构造提示词：使用 task 级别的 prompt
             file_name = Path(task.primary_file).name if task.primary_file else ""
             prompt = task.prompt.replace("{file}", file_name)
@@ -818,9 +877,17 @@ class JobRunner:
                         prompt,
                         self.config,
                         self.history,
-                        skip_setup=False,  # 阶段一：每个任务都新建会话
+                        skip_setup=session_active,
                     )
                 record.slot_id = slot_id
+
+                # ── 更新会话计数器 ──
+                if record.status == "success":
+                    session_uploads += task.file_count
+                    session_turns += 1
+                elif record.status == "failed":
+                    # 失败后会话可能不可靠，下次任务强制新建
+                    session_active = False
 
                 # 记录 recipe_fn 完成时间
                 task_end = time.time()
@@ -880,6 +947,7 @@ class JobRunner:
                     f"({attempt + 1}/{MAX_TASK_RETRIES})"
                 )
                 await asyncio.sleep(retry_delay)
+                session_active = False  # 失败后下次强制新建会话
                 await self._queue.put((task, attempt + 1))
                 last_task_end = time.time()
                 continue
