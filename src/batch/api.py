@@ -248,6 +248,7 @@ async def create_job(
     turns_per_session: int = Form(10),
     max_uploads_per_session: int = Form(20),
     output_dir: str = Form(""),
+    tasks_meta: str = Form("[]"),
     files: List[UploadFile] = File(default=[]),
 ):
     """创建新 Job。接受表单数据 + 文件上传。"""
@@ -305,7 +306,33 @@ async def create_job(
         if vars_dict:
             config["defaults"]["prompt_vars"] = vars_dict
 
-    if saved_files:
+    # 构造 tasks
+    try:
+        meta_list = json.loads(tasks_meta) if tasks_meta else []
+    except json.JSONDecodeError:
+        meta_list = []
+
+    if meta_list:
+        # 从前端传来的任务元数据构造 tasks
+        file_map = {}  # filename → saved_path
+        for saved in saved_files:
+            file_map[os.path.basename(saved)] = saved
+
+        config["tasks"] = []
+        for m in meta_list:
+            task = {}
+            if m.get("filename") and m["filename"] in file_map:
+                task["file"] = file_map[m["filename"]]
+            if m.get("prompt"):
+                task["prompt"] = m["prompt"]
+            if m.get("model"):
+                task["model"] = m["model"]
+            if m.get("output_name"):
+                task["output_name"] = m["output_name"]
+            if not task.get("file") and not task.get("prompt"):
+                task["prompt"] = prompt or "(待填写)"
+            config["tasks"].append(task)
+    elif saved_files:
         config["tasks"] = [{"file": f} for f in saved_files]
     else:
         config["tasks"] = [{"prompt": prompt or "(待填写)"}]
@@ -359,6 +386,15 @@ async def start_job(job_id: str, config_path: str = ""):
 
     async def _run_wrapper():
         try:
+            # 清理残留的浏览器锁文件，避免启动失败
+            import glob
+
+            for lock_file in glob.glob("/tmp/aizex-recovery-profile-*/SingletonLock"):
+                try:
+                    os.remove(lock_file)
+                    logger.info(f"清理残留锁文件: {lock_file}")
+                except OSError:
+                    pass
             await runner.run()
             rj.status = "completed"
         except asyncio.CancelledError:

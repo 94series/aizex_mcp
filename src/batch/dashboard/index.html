@@ -326,6 +326,7 @@ function CreatePage() {
         output_dir: '',
     });
     const [files, setFiles] = useState([]);
+    const [tasks, setTasks] = useState([]);  // [{file: File|null, prompt: '', model: '', output_name: ''}]
     const [yamlContent, setYamlContent] = useState('');
     const [templates, setTemplates] = useState([]);
     const [models, setModels] = useState([]);
@@ -347,6 +348,38 @@ function CreatePage() {
         }
     };
 
+    const addTask = (file = null) => {
+        setTasks(prev => [...prev, {
+            id: Date.now() + Math.random(),
+            file: file,
+            prompt: '',
+            model: '',
+            output_name: '',
+        }]);
+    };
+
+    const removeTask = (id) => {
+        setTasks(prev => prev.filter(t => t.id !== id));
+    };
+
+    const updateTask = (id, key, val) => {
+        setTasks(prev => prev.map(t => t.id === id ? {...t, [key]: val} : t));
+    };
+
+    const handleFileUpload = (e) => {
+        const newFiles = [...e.target.files];
+        setFiles(prev => [...prev, ...newFiles]);
+        newFiles.forEach(f => {
+            setTasks(prev => [...prev, {
+                id: Date.now() + Math.random(),
+                file: f,
+                prompt: '',
+                model: '',
+                output_name: '',
+            }]);
+        });
+    };
+
     const generateYaml = () => {
         const cfg = {
             name: form.name || '未命名任务',
@@ -361,8 +394,16 @@ function CreatePage() {
                 turns_per_session: parseInt(form.turns_per_session) || 10,
                 max_uploads_per_session: parseInt(form.max_uploads_per_session) || 20,
             },
-            tasks: files.length > 0
-                ? [...files].map(f => ({ file: f.name }))
+            tasks: tasks.length > 0
+                ? tasks.map(t => {
+                    const task = {};
+                    if (t.file) task.file = t.file.name;
+                    if (t.prompt) task.prompt = t.prompt;
+                    if (t.model) task.model = t.model;
+                    if (t.output_name) task.output_name = t.output_name;
+                    if (!task.file && !task.prompt) task.prompt = form.prompt || '(待填写)';
+                    return task;
+                })
                 : [{ prompt: form.prompt || '(待填写)' }],
         };
         let yaml = `name: "${cfg.name}"\nslots: ${cfg.slots}\npools: [${cfg.pools.join(', ')}]\n`;
@@ -376,8 +417,17 @@ function CreatePage() {
         }
         yaml += `\ntasks:\n`;
         cfg.tasks.forEach(t => {
-            if (t.file) yaml += `  - file: ${t.file}\n`;
-            else yaml += `  - prompt: "${t.prompt}"\n`;
+            const parts = [];
+            if (t.file) parts.push(`file: ${t.file}`);
+            if (t.prompt) parts.push(`prompt: "${t.prompt.replace(/"/g, '\\"').split('\\n')[0]}..."`);
+            if (t.model) parts.push(`model: "${t.model}"`);
+            if (t.output_name) parts.push(`output_name: "${t.output_name}"`);
+            if (parts.length <= 1) {
+                yaml += `  - ${parts[0] || 'prompt: "(待填写)"'}\n`;
+            } else {
+                yaml += `  - ${parts[0]}\n`;
+                parts.slice(1).forEach(p => { yaml += `    ${p}\n`; });
+            }
         });
         return yaml;
     };
@@ -397,9 +447,29 @@ function CreatePage() {
             fd.append('turns_per_session', form.turns_per_session);
             fd.append('max_uploads_per_session', form.max_uploads_per_session);
             fd.append('output_dir', form.output_dir);
-            for (const f of files) {
+
+            // 上传所有任务中的文件
+            const taskFiles = tasks.filter(t => t.file).map(t => t.file);
+            for (const f of taskFiles) {
                 fd.append('files', f);
             }
+            // 如果没有 task 但有直接上传的 files
+            if (taskFiles.length === 0) {
+                for (const f of files) {
+                    fd.append('files', f);
+                }
+            }
+
+            // 传递 tasks 元数据（JSON 序列化）
+            if (tasks.length > 0) {
+                fd.append('tasks_meta', JSON.stringify(tasks.map(t => ({
+                    filename: t.file ? t.file.name : null,
+                    prompt: t.prompt || '',
+                    model: t.model || '',
+                    output_name: t.output_name || '',
+                }))));
+            }
+
             const result = await API.post('/api/jobs', fd);
             setStatus(`任务已创建: ${result.job_id}`);
 
@@ -521,16 +591,63 @@ function CreatePage() {
                         </div>
                     </div>
 
-                    {/* 文件上传 */}
+                    {/* 任务列表 */}
                     <div>
-                        <label className="block text-sm font-medium text-gray-700 mb-1">上传文件</label>
-                        <input type="file" multiple onChange={e => setFiles([...e.target.files])}
-                            className="w-full border rounded px-3 py-2 text-sm" />
-                        {files.length > 0 && (
-                            <div className="mt-2 text-sm text-gray-500">
-                                已选择 {files.length} 个文件: {[...files].map(f => f.name).join(', ')}
+                        <div className="flex justify-between items-center mb-2">
+                            <label className="block text-sm font-medium text-gray-700">任务列表</label>
+                            <div className="flex gap-2">
+                                <label className="text-xs px-3 py-1 bg-blue-100 text-blue-700 rounded cursor-pointer hover:bg-blue-200">
+                                    + 上传文件
+                                    <input type="file" multiple className="hidden" onChange={handleFileUpload} />
+                                </label>
+                                <button onClick={() => addTask()}
+                                    className="text-xs px-3 py-1 bg-green-100 text-green-700 rounded hover:bg-green-200">
+                                    + 纯文本任务
+                                </button>
+                            </div>
+                        </div>
+
+                        {tasks.length === 0 ? (
+                            <div className="border-2 border-dashed border-gray-200 rounded-lg p-6 text-center text-sm text-gray-400">
+                                点击上方按钮添加任务。上传文件会自动创建对应任务。
+                                <br/>如果不添加任务，将使用上面的 Prompt 创建单个任务。
+                            </div>
+                        ) : (
+                            <div className="space-y-2 max-h-80 overflow-y-auto">
+                                {tasks.map((t, idx) => (
+                                    <div key={t.id} className="border rounded p-3 bg-gray-50 text-sm">
+                                        <div className="flex justify-between items-start mb-2">
+                                            <span className="text-xs text-gray-500">任务 {idx + 1}</span>
+                                            <button onClick={() => removeTask(t.id)}
+                                                className="text-xs text-red-400 hover:text-red-600">删除</button>
+                                        </div>
+                                        <div className="grid grid-cols-2 gap-2">
+                                            <div>
+                                                <span className="text-xs text-gray-500">文件：</span>
+                                                <span className="text-xs font-mono">{t.file ? t.file.name : '（无）'}</span>
+                                            </div>
+                                            <div>
+                                                <input type="text" value={t.output_name}
+                                                    onChange={e => updateTask(t.id, 'output_name', e.target.value)}
+                                                    className="w-full border rounded px-2 py-1 text-xs"
+                                                    placeholder="输出文件名（可选）" />
+                                            </div>
+                                        </div>
+                                        <textarea value={t.prompt}
+                                            onChange={e => updateTask(t.id, 'prompt', e.target.value)}
+                                            className="w-full border rounded px-2 py-1 text-xs font-mono mt-1"
+                                            rows="2" placeholder="自定义 prompt（留空则用默认 prompt）" />
+                                        <input type="text" value={t.model}
+                                            onChange={e => updateTask(t.id, 'model', e.target.value)}
+                                            className="w-full border rounded px-2 py-1 text-xs mt-1"
+                                            placeholder="自定义模型（留空则用默认模型）" list="model-list" />
+                                    </div>
+                                ))}
                             </div>
                         )}
+                        <div className="mt-1 text-xs text-gray-400">
+                            共 {tasks.length} 个任务，其中 {tasks.filter(t => t.file).length} 个有文件
+                        </div>
                     </div>
 
                     {/* 输出目录 */}
