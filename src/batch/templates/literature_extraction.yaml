@@ -1,0 +1,20 @@
+title: "文献数据提取"
+description: "从学术论文中提取材料性能参数，输出 markdown 表格"
+recipe: upload_and_process
+prompt: |
+  请从这篇论文中提取以下信息，以 markdown 表格输出：
+  - 材料名称和类型（目标材料：{material_type}）
+  - 制备方法
+  - 性能参数（通量、截留率、接触角等）
+  - 测试条件（温度、压力、进料浓度等）
+  - 主要结论
+
+  如果某项信息论文中未提及，在表格中标注"未提及"。
+  表格使用中文表头。
+variables:
+  material_type:
+    description: "目标材料类型"
+    default: ""
+  output_format:
+    description: "输出格式"
+    default: "markdown_table"

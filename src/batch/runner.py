@@ -23,6 +23,7 @@ from src.batch.recipe_helpers import (
     setup_session,
     snapshot_last_response,
 )
+from src.batch.templates.loader import resolve_template_prompt
 
 logger = logging.getLogger(__name__)
 
@@ -138,6 +139,18 @@ class JobConfig:
         config.tasks_per_turn = int(
             defaults.get("tasks_per_turn", data.get("tasks_per_turn", 1))
         )
+
+        # ── 解析 prompt 模板 ──
+        template_name = defaults.get("prompt_template", data.get("prompt_template", ""))
+        template_vars = defaults.get("prompt_vars", data.get("prompt_vars", {}))
+        if template_name and not defaults.get("prompt") and not config.prompt:
+            try:
+                config.prompt = resolve_template_prompt(template_name, template_vars)
+                logger.info(f"使用模板 '{template_name}' 生成 prompt")
+            except Exception as e:
+                logger.warning(
+                    f"模板 '{template_name}' 解析失败: {e}，请手动指定 prompt"
+                )
 
         # ── 解析 tasks 模式（新格式） ──
         raw_tasks = data.get("tasks")
