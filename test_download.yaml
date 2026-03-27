@@ -1,0 +1,19 @@
+# 保存为 ~/test_download.yaml
+name: "download-test"
+slots: 1
+pools: [0]
+timeout_sec: 120
+recipe: upload_and_process
+
+defaults:
+  model: "Claude Sonnet 4.6 Thinking"  # 改成你实际的模型
+  output_dir: ~/batch_test/download/
+
+tasks:
+  # 任务1：让 AI 生成一个 CSV 文件（大概率会触发下载）
+  - prompt: "请生成一个包含5种常见纳滤膜材料的CSV文件，列包括：材料名称,类型,典型通量(LMH),截留率(%),参考文献。直接生成文件，不要只输出文本。"
+    output_name: "csv_download_test"
+
+  # 任务2：普通文本回复（不会触发下载，走 .md 保存）
+  - prompt: "用一句话说明什么是纳滤膜"
+    output_name: "text_only_test"

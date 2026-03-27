@@ -1,0 +1,19 @@
+name: "upload-test"
+slots: 2
+pools: [0,1]
+timeout_sec: 120
+recipe: upload_and_process
+
+defaults:
+  model: "GPT-5.3 Instant"
+  output_dir: ~/batch_test/upload/
+
+tasks:
+  - file: ~/111.md
+    prompt: "用一句话总结这个文档的主题"
+    output_name: "摘要测试"
+  - file: ~/222.txt
+    prompt: "列出文档中的关键数据"
+    output_dir: ~/batch_test/upload_special/
+    output_name: "数据提取"
+    model: "GPT-4.1 mini"

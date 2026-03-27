@@ -13,6 +13,7 @@ from datetime import datetime
 from pathlib import Path
 from typing import List, Optional
 
+from src.batch.credits import CreditMonitor
 from src.batch.engine import SlotPool
 from src.batch.history import History, TaskRecord
 from src.batch.recipe_helpers import (
@@ -253,10 +254,13 @@ async def recipe_upload_and_process(
 
         # 2. 上传所有文件（如果有）— 支持多文件，带重试和验证
         for file_path in task.files:
-            if not file_path or not os.path.exists(file_path):
-                if file_path:
-                    logger.warning(f"[Slot {slot_id}] 文件不存在: {file_path}")
+            if not file_path:
                 continue
+            if not os.path.exists(file_path):
+                record.status = "failed"
+                record.error = f"文件不存在: {file_path}"
+                logger.warning(f"[Slot {slot_id}] 文件不存在: {file_path}")
+                return record
 
             max_retries = 3
             upload_success = False
@@ -351,23 +355,60 @@ async def recipe_upload_and_process(
         # 5. 保存回复文本到 task 级别的 output_dir
         history.save_response_to(task_output_dir, save_name, response_text)
 
-        # 6. 检查并下载生成的文件
+        # 6. 检查并下载本轮生成的文件
+        #    关键：用 message_index 过滤，只下载最后一条消息的文件，
+        #    避免会话复用时重复下载旧消息的文件。
         try:
             downloads = await service.check_downloads()
             if downloads.success and downloads.downloads:
-                logger.info(
-                    f"[Slot {slot_id}] Found {len(downloads.downloads)} downloadable files"
-                )
-                dl_result = await service.download_all()
-                if dl_result.success:
-                    record.downloaded_files = [d.file_name for d in downloads.downloads]
+                # 过滤：只处理最后一条消息中的下载链接
+                last_msg_idx = max(dl.message_index for dl in downloads.downloads)
+                new_downloads = [
+                    dl for dl in downloads.downloads if dl.message_index == last_msg_idx
+                ]
+
+                if new_downloads:
                     logger.info(
-                        f"[Slot {slot_id}] Downloaded {len(record.downloaded_files)} files"
+                        f"[Slot {slot_id}] Found {len(new_downloads)} downloadable "
+                        f"files in last message (session total: "
+                        f"{len(downloads.downloads)})"
                     )
+                    import shutil
+
+                    for dl in new_downloads:
+                        dl_result = await service.download_file(dl.index)
+
+                        if dl_result.success:
+                            fname = (
+                                dl.file_name
+                                or (dl_result.details or {}).get("filename", "")
+                                or "unknown"
+                            )
+                            record.downloaded_files.append(fname)
+
+                            # 复制到 task 输出目录
+                            src_path = (dl_result.details or {}).get("save_path", "")
+                            if src_path and os.path.exists(src_path):
+                                dst_dir = os.path.join(task_output_dir, "downloads")
+                                os.makedirs(dst_dir, exist_ok=True)
+                                dst_path = os.path.join(
+                                    dst_dir, os.path.basename(src_path)
+                                )
+                                shutil.copy2(src_path, dst_path)
+                                logger.info(
+                                    f"[Slot {slot_id}] Copied "
+                                    f"{os.path.basename(src_path)} → {dst_dir}"
+                                )
+                        else:
+                            logger.warning(
+                                f"[Slot {slot_id}] Download #{dl.index} failed: "
+                                f"{dl_result.message}"
+                            )
+                        await asyncio.sleep(1)
                 else:
-                    logger.warning(
-                        f"[Slot {slot_id}] download_all failed: {dl_result.message}"
-                    )
+                    logger.debug(f"[Slot {slot_id}] No new downloads in last message")
+            else:
+                logger.debug(f"[Slot {slot_id}] No downloads available")
         except Exception as e:
             logger.warning(f"[Slot {slot_id}] Download check failed: {e}")
 
@@ -629,6 +670,7 @@ class JobRunner:
     def __init__(self, config: JobConfig):
         self.config = config
         self.history = History(config.output_dir)
+        self.credit_monitor = CreditMonitor()
         self.pool: SlotPool | None = None
         self._queue: asyncio.Queue = asyncio.Queue()
 
@@ -667,6 +709,20 @@ class JobRunner:
         print(f"Recipe: {config.recipe}")
         print(f"Model: {config.model or '(default)'}")
         print(f"Tasks: {len(pending_tasks)} pending, {len(completed)} completed")
+
+        # ── 加载模型积分消耗信息 ──
+        try:
+            first_slot = (
+                self.pool.active_slot_ids()[0] if self.pool.active_slot_ids() else 0
+            )
+            first_service = self.pool.get(first_slot)
+            if first_service:
+                await self.credit_monitor.load_model_costs(first_service)
+                credits = await self.credit_monitor.refresh_credits(first_service)
+                print(f"Credits: {credits}")
+        except Exception as e:
+            logger.warning(f"积分信息加载失败（将跳过积分监控）: {e}")
+
         print(f"Slots: {config.slots}, Pools: {config.pools}")
         print(f"Output: {config.output_dir}")
         print(f"{'=' * 60}\n")
@@ -850,6 +906,12 @@ class JobRunner:
                 session_active = True
                 logger.info(f"[Slot {slot_id}] 新会话已建立, model={session_model}")
 
+            # ── 积分检查 ──
+            if task_model:
+                await self.credit_monitor.ensure_credits(
+                    service, task_model, slot_id=slot_id
+                )
+
             # 构造提示词：使用 task 级别的 prompt
             file_name = Path(task.primary_file).name if task.primary_file else ""
             prompt = task.prompt.replace("{file}", file_name)
@@ -885,6 +947,10 @@ class JobRunner:
                 if record.status == "success":
                     session_uploads += task.file_count
                     session_turns += 1
+                    # 更新积分缓存
+                    self.credit_monitor.update_after_task(
+                        task.model or self.config.model
+                    )
                 elif record.status == "failed":
                     # 失败后会话可能不可靠，下次任务强制新建
                     session_active = False

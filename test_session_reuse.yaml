@@ -1,0 +1,23 @@
+# 保存为 ~/test_session_reuse.yaml
+name: "session-reuse-test"
+slots: 1
+pools: [0]
+timeout_sec: 60
+recipe: prompt_only
+
+defaults:
+  model: "GPT-5.3 Instant"  # 改成你号池里实际有的模型
+  output_dir: ~/batch_test/session_reuse/
+  turns_per_session: 3
+
+tasks:
+  - prompt: "只回复两个字：任务一"
+    output_name: "t1"
+  - prompt: "只回复两个字：任务二"
+    output_name: "t2"
+  - prompt: "只回复两个字：任务三"
+    output_name: "t3"
+  - prompt: "只回复两个字：任务四"
+    output_name: "t4"
+  - prompt: "只回复两个字：任务五"
+    output_name: "t5"
