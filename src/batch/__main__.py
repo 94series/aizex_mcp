@@ -5,6 +5,7 @@
     python3 -m src.batch status job.json       # 查看进度
     python3 -m src.batch resume job.json       # 重跑失败的
     python3 -m src.batch create                # 创建示例 job 文件
+    python3 -m src.batch dashboard             # 启动 Web 管理面板
 """
 
 import argparse
@@ -126,6 +127,13 @@ def cmd_create(args):
     print(f"\n编辑后运行: python3 -m src.batch run {output_path}")
 
 
+def cmd_dashboard(args):
+    """启动 Web 管理面板。"""
+    from src.batch.api import start_dashboard
+
+    start_dashboard(host=args.host, port=args.port)
+
+
 def main():
     parser = argparse.ArgumentParser(
         prog="python3 -m src.batch",
@@ -159,6 +167,12 @@ def main():
     p_create = subparsers.add_parser("create", help="创建示例 job 文件")
     p_create.add_argument("--output", "-o", default="", help="输出路径")
     p_create.set_defaults(func=cmd_create)
+
+    # dashboard
+    p_dash = subparsers.add_parser("dashboard", help="启动 Web 管理面板")
+    p_dash.add_argument("--port", type=int, default=8080, help="端口号 (默认 8080)")
+    p_dash.add_argument("--host", default="0.0.0.0", help="监听地址 (默认 0.0.0.0)")
+    p_dash.set_defaults(func=cmd_dashboard)
 
     args = parser.parse_args()
     if not args.command:

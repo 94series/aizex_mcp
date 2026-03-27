@@ -722,20 +722,6 @@ class JobRunner:
         print(f"Recipe: {config.recipe}")
         print(f"Model: {config.model or '(default)'}")
         print(f"Tasks: {len(pending_tasks)} pending, {len(completed)} completed")
-
-        # ── 加载模型积分消耗信息 ──
-        try:
-            first_slot = (
-                self.pool.active_slot_ids()[0] if self.pool.active_slot_ids() else 0
-            )
-            first_service = self.pool.get(first_slot)
-            if first_service:
-                await self.credit_monitor.load_model_costs(first_service)
-                credits = await self.credit_monitor.refresh_credits(first_service)
-                print(f"Credits: {credits}")
-        except Exception as e:
-            logger.warning(f"积分信息加载失败（将跳过积分监控）: {e}")
-
         print(f"Slots: {config.slots}, Pools: {config.pools}")
         print(f"Output: {config.output_dir}")
         print(f"{'=' * 60}\n")
@@ -750,6 +736,19 @@ class JobRunner:
         except Exception as e:
             print(f"❌ Slot 启动失败: {e}")
             return {"error": str(e)}
+
+        # ── 加载模型积分消耗信息 ──
+        try:
+            first_slot = (
+                self.pool.active_slot_ids()[0] if self.pool.active_slot_ids() else 0
+            )
+            first_service = self.pool.get(first_slot)
+            if first_service:
+                await self.credit_monitor.load_model_costs(first_service)
+                credits = await self.credit_monitor.refresh_credits(first_service)
+                print(f"Credits: {credits}")
+        except Exception as e:
+            logger.warning(f"积分信息加载失败（将跳过积分监控）: {e}")
 
         # 入队
         for t in pending_tasks:
