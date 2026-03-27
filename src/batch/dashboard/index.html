@@ -1,0 +1,811 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>Aizex 批量任务面板</title>
+    <script src="https://cdn.tailwindcss.com"></script>
+    <script src="https://unpkg.com/react@18/umd/react.production.min.js"></script>
+    <script src="https://unpkg.com/react-dom@18/umd/react-dom.production.min.js"></script>
+    <script src="https://unpkg.com/@babel/standalone/babel.min.js"></script>
+    <style>
+        .log-container { font-family: 'Menlo', 'Monaco', 'Courier New', monospace; font-size: 12px; }
+        .log-INFO { color: #22c55e; }
+        .log-WARNING { color: #eab308; }
+        .log-ERROR { color: #ef4444; }
+        .log-DEBUG { color: #6b7280; }
+        .fade-in { animation: fadeIn 0.3s ease-in; }
+        @keyframes fadeIn { from { opacity: 0; transform: translateY(10px); } to { opacity: 1; transform: translateY(0); } }
+        .status-running { color: #3b82f6; }
+        .status-completed { color: #22c55e; }
+        .status-failed { color: #ef4444; }
+        .status-stopped { color: #6b7280; }
+        .status-created { color: #8b5cf6; }
+        .status-paused { color: #eab308; }
+    </style>
+</head>
+<body class="bg-gray-50">
+<div id="root"></div>
+<script type="text/babel">
+const { useState, useEffect, useRef, useCallback } = React;
+
+// ═══════════════════════════════════════════
+// API 工具函数
+// ═══════════════════════════════════════════
+
+const API = {
+    async get(url) {
+        const r = await fetch(url);
+        if (!r.ok) throw new Error(await r.text());
+        return r.json();
+    },
+    async post(url, data) {
+        const r = await fetch(url, {
+            method: 'POST',
+            headers: data instanceof FormData ? {} : {'Content-Type': 'application/json'},
+            body: data instanceof FormData ? data : JSON.stringify(data),
+        });
+        if (!r.ok) throw new Error(await r.text());
+        return r.json();
+    },
+    async put(url, data) {
+        const r = await fetch(url, {
+            method: 'PUT',
+            headers: data instanceof FormData ? {} : {'Content-Type': 'application/json'},
+            body: data instanceof FormData ? data : JSON.stringify(data),
+        });
+        if (!r.ok) throw new Error(await r.text());
+        return r.json();
+    },
+    async del(url) {
+        const r = await fetch(url, { method: 'DELETE' });
+        if (!r.ok) throw new Error(await r.text());
+        return r.json();
+    },
+};
+
+// ═══════════════════════════════════════════
+// 组件：导航标签页
+// ═══════════════════════════════════════════
+
+function Tabs({ active, onChange }) {
+    const tabs = [
+        { id: 'jobs', label: '任务管理' },
+        { id: 'create', label: '创建任务' },
+        { id: 'templates', label: '模板库' },
+        { id: 'logs', label: '实时日志' },
+    ];
+    return (
+        <div className="flex border-b border-gray-200 bg-white">
+            {tabs.map(t => (
+                <button key={t.id}
+                    className={`px-6 py-3 text-sm font-medium border-b-2 transition-colors ${
+                        active === t.id
+                            ? 'border-blue-500 text-blue-600'
+                            : 'border-transparent text-gray-500 hover:text-gray-700'
+                    }`}
+                    onClick={() => onChange(t.id)}>
+                    {t.label}
+                </button>
+            ))}
+        </div>
+    );
+}
+
+// ═══════════════════════════════════════════
+// 组件：积分状态栏
+// ═══════════════════════════════════════════
+
+function CreditBar({ credits }) {
+    if (!credits) return null;
+    // 当无运行中 job 时，credits 为 {status: "...", is_paused: false}
+    if (!credits.status || typeof credits.status === 'string') {
+        return <span className="text-xs text-gray-400">积分: 暂无数据</span>;
+    }
+    const s = credits.status;
+    const stdPct = s.standard_total > 0 ? ((s.standard_remaining / s.standard_total) * 100) : 0;
+    const prePct = s.premium_total > 0 ? ((s.premium_remaining / s.premium_total) * 100) : 0;
+    return (
+        <div className="flex items-center gap-6 text-sm">
+            <div className="flex items-center gap-2">
+                <span className="text-gray-500">标准积分:</span>
+                <div className="w-32 h-2 bg-gray-200 rounded-full overflow-hidden">
+                    <div className={`h-full rounded-full transition-all ${stdPct < 20 ? 'bg-red-500' : 'bg-blue-500'}`}
+                         style={{width: `${stdPct}%`}} />
+                </div>
+                <span className="font-mono">{(s.standard_remaining || 0).toFixed(1)}/{s.standard_total}</span>
+            </div>
+            <div className="flex items-center gap-2">
+                <span className="text-gray-500">高级积分:</span>
+                <div className="w-32 h-2 bg-gray-200 rounded-full overflow-hidden">
+                    <div className={`h-full rounded-full transition-all ${prePct < 20 ? 'bg-red-500' : 'bg-purple-500'}`}
+                         style={{width: `${prePct}%`}} />
+                </div>
+                <span className="font-mono">{(s.premium_remaining || 0).toFixed(1)}/{s.premium_total}</span>
+            </div>
+            {credits.is_paused && <span className="text-yellow-600 font-medium">积分不足已暂停</span>}
+        </div>
+    );
+}
+
+// ═══════════════════════════════════════════
+// 页面：任务管理
+// ═══════════════════════════════════════════
+
+function JobsPage() {
+    const [jobs, setJobs] = useState([]);
+    const [selected, setSelected] = useState(null);
+    const [detail, setDetail] = useState(null);
+    const [responseContent, setResponseContent] = useState(null);
+
+    const refresh = useCallback(async () => {
+        try {
+            const data = await API.get('/api/jobs');
+            setJobs(data.jobs || []);
+        } catch (e) { console.error(e); }
+    }, []);
+
+    useEffect(() => { refresh(); const t = setInterval(refresh, 5000); return () => clearInterval(t); }, []);
+
+    const loadDetail = async (jobId) => {
+        setSelected(jobId);
+        setResponseContent(null);
+        try {
+            const data = await API.get(`/api/jobs/${jobId}`);
+            setDetail(data);
+        } catch (e) { console.error(e); }
+    };
+
+    const startJob = async (jobId, configPath) => {
+        try {
+            const fd = new FormData();
+            if (configPath) fd.append('config_path', configPath);
+            await API.post(`/api/jobs/${jobId}/start?config_path=${encodeURIComponent(configPath || '')}`, fd);
+            refresh();
+        } catch (e) { alert(`启动失败: ${e.message}`); }
+    };
+
+    const stopJob = async (jobId) => {
+        try {
+            await API.post(`/api/jobs/${jobId}/stop`, new FormData());
+            refresh();
+        } catch (e) { alert(`停止失败: ${e.message}`); }
+    };
+
+    const retryTask = async (jobId, taskName) => {
+        try {
+            await API.post(`/api/jobs/${jobId}/retry/${encodeURIComponent(taskName)}`, new FormData());
+            alert('重试任务已启动');
+            refresh();
+        } catch (e) { alert(`重试失败: ${e.message}`); }
+    };
+
+    const viewResponse = async (jobId, filename) => {
+        try {
+            const data = await API.get(`/api/jobs/${jobId}/responses/${encodeURIComponent(filename)}`);
+            setResponseContent(data);
+        } catch (e) { alert(`获取失败: ${e.message}`); }
+    };
+
+    return (
+        <div className="flex h-[calc(100vh-120px)]">
+            {/* 左侧：Job 列表 */}
+            <div className="w-80 border-r border-gray-200 overflow-y-auto bg-white">
+                <div className="p-3 border-b border-gray-100 flex justify-between items-center">
+                    <span className="font-medium text-gray-700">任务列表</span>
+                    <button onClick={refresh} className="text-blue-500 text-sm hover:underline">刷新</button>
+                </div>
+                {jobs.map(job => (
+                    <div key={job.job_id}
+                        className={`p-3 border-b border-gray-50 cursor-pointer hover:bg-gray-50 transition-colors ${
+                            selected === job.job_id ? 'bg-blue-50 border-l-4 border-l-blue-500' : ''
+                        }`}
+                        onClick={() => loadDetail(job.job_id)}>
+                        <div className="flex justify-between items-start">
+                            <span className="font-medium text-sm truncate">{job.name || job.job_id}</span>
+                            <span className={`text-xs font-mono status-${job.status}`}>{job.status}</span>
+                        </div>
+                        <div className="text-xs text-gray-500 mt-1">
+                            {job.model && <span className="mr-2">{job.model}</span>}
+                            <span>{job.completed_tasks || 0}/{job.total_tasks || '?'} 完成</span>
+                        </div>
+                        <div className="flex gap-1 mt-2">
+                            {(job.status === 'created' || job.status === 'completed' || job.status === 'failed' || job.status === 'stopped') && (
+                                <button onClick={e => { e.stopPropagation(); startJob(job.job_id, job.config_path); }}
+                                    className="text-xs px-2 py-0.5 bg-green-100 text-green-700 rounded hover:bg-green-200">
+                                    启动
+                                </button>
+                            )}
+                            {job.status === 'running' && (
+                                <button onClick={e => { e.stopPropagation(); stopJob(job.job_id); }}
+                                    className="text-xs px-2 py-0.5 bg-red-100 text-red-700 rounded hover:bg-red-200">
+                                    停止
+                                </button>
+                            )}
+                        </div>
+                    </div>
+                ))}
+                {jobs.length === 0 && <div className="p-6 text-center text-gray-400 text-sm">暂无任务</div>}
+            </div>
+
+            {/* 右侧：详情 */}
+            <div className="flex-1 overflow-y-auto p-4">
+                {!detail ? (
+                    <div className="flex items-center justify-center h-full text-gray-400">
+                        选择一个任务查看详情
+                    </div>
+                ) : (
+                    <div className="fade-in">
+                        <h2 className="text-lg font-bold mb-4">{detail.name || detail.job_id}</h2>
+
+                        {/* 进度条 */}
+                        {detail.total_tasks > 0 && (
+                            <div className="mb-4">
+                                <div className="flex justify-between text-sm text-gray-600 mb-1">
+                                    <span>进度: {detail.completed_tasks || 0}/{detail.total_tasks}</span>
+                                    <span>{((detail.completed_tasks || 0) / detail.total_tasks * 100).toFixed(0)}%</span>
+                                </div>
+                                <div className="w-full h-3 bg-gray-200 rounded-full overflow-hidden">
+                                    <div className="h-full bg-blue-500 rounded-full transition-all"
+                                         style={{width: `${(detail.completed_tasks || 0) / detail.total_tasks * 100}%`}} />
+                                </div>
+                            </div>
+                        )}
+
+                        {/* 积分信息 */}
+                        {detail.credits && <div className="mb-4"><CreditBar credits={detail.credits} /></div>}
+
+                        {/* 任务历史表格 */}
+                        {detail.history && detail.history.length > 0 && (
+                            <div className="bg-white rounded-lg shadow overflow-hidden">
+                                <table className="w-full text-sm">
+                                    <thead className="bg-gray-50">
+                                        <tr>
+                                            <th className="px-3 py-2 text-left text-gray-600">任务</th>
+                                            <th className="px-3 py-2 text-left text-gray-600">状态</th>
+                                            <th className="px-3 py-2 text-left text-gray-600">耗时</th>
+                                            <th className="px-3 py-2 text-left text-gray-600">回复长度</th>
+                                            <th className="px-3 py-2 text-left text-gray-600">操作</th>
+                                        </tr>
+                                    </thead>
+                                    <tbody>
+                                        {detail.history.map((h, i) => (
+                                            <tr key={i} className="border-t border-gray-100 hover:bg-gray-50">
+                                                <td className="px-3 py-2 font-mono text-xs">{h.file}</td>
+                                                <td className={`px-3 py-2 status-${h.status || 'unknown'}`}>
+                                                    {h.status === 'success' ? '✓' : h.status === 'failed' ? '✗' : '?'} {h.status}
+                                                    {h.error && <div className="text-xs text-red-400 mt-1">{h.error}</div>}
+                                                </td>
+                                                <td className="px-3 py-2">{h.duration_sec != null ? `${h.duration_sec}s` : '-'}</td>
+                                                <td className="px-3 py-2">{h.response_length || '-'}</td>
+                                                <td className="px-3 py-2">
+                                                    <button onClick={() => viewResponse(selected, `${h.file}.md`)}
+                                                        className="text-blue-500 text-xs hover:underline mr-2">查看</button>
+                                                    {h.status === 'failed' && (
+                                                        <button onClick={() => retryTask(selected, h.file)}
+                                                            className="text-orange-500 text-xs hover:underline">重跑</button>
+                                                    )}
+                                                </td>
+                                            </tr>
+                                        ))}
+                                    </tbody>
+                                </table>
+                            </div>
+                        )}
+
+                        {/* 回复内容查看 */}
+                        {responseContent && (
+                            <div className="mt-4 bg-white rounded-lg shadow p-4 fade-in">
+                                <div className="flex justify-between items-center mb-2">
+                                    <h3 className="font-medium text-gray-700">{responseContent.filename}</h3>
+                                    <button onClick={() => setResponseContent(null)}
+                                        className="text-gray-400 hover:text-gray-600">&times;</button>
+                                </div>
+                                <pre className="text-sm bg-gray-50 p-3 rounded overflow-auto max-h-96 whitespace-pre-wrap">
+                                    {responseContent.content}
+                                </pre>
+                            </div>
+                        )}
+                    </div>
+                )}
+            </div>
+        </div>
+    );
+}
+
+// ═══════════════════════════════════════════
+// 页面：创建任务
+// ═══════════════════════════════════════════
+
+function CreatePage() {
+    const [mode, setMode] = useState('form');
+    const [form, setForm] = useState({
+        name: '', model: '', recipe: 'upload_and_process', prompt: '',
+        prompt_template: '', slots: 1, pools: '0', timeout_sec: 300,
+        turns_per_session: 10, max_uploads_per_session: 20,
+        output_dir: '',
+    });
+    const [files, setFiles] = useState([]);
+    const [yamlContent, setYamlContent] = useState('');
+    const [templates, setTemplates] = useState([]);
+    const [models, setModels] = useState([]);
+    const [status, setStatus] = useState('');
+
+    useEffect(() => {
+        API.get('/api/templates').then(d => setTemplates(d.templates || [])).catch(() => {});
+        API.get('/api/models').then(d => setModels(d.models || [])).catch(() => {});
+    }, []);
+
+    const updateForm = (key, val) => setForm(prev => ({...prev, [key]: val}));
+
+    const handleTemplateSelect = (tmplName) => {
+        const t = templates.find(x => x.name === tmplName);
+        if (t) {
+            updateForm('prompt_template', tmplName);
+            updateForm('prompt', t.prompt);
+            updateForm('recipe', t.recipe || 'upload_and_process');
+        }
+    };
+
+    const generateYaml = () => {
+        const cfg = {
+            name: form.name || '未命名任务',
+            slots: parseInt(form.slots) || 1,
+            pools: form.pools.split(',').map(p => parseInt(p.trim())).filter(n => !isNaN(n)),
+            timeout_sec: parseInt(form.timeout_sec) || 300,
+            recipe: form.recipe,
+            defaults: {
+                model: form.model,
+                prompt: form.prompt,
+                output_dir: form.output_dir || `~/batch_output/${form.name || 'job'}/`,
+                turns_per_session: parseInt(form.turns_per_session) || 10,
+                max_uploads_per_session: parseInt(form.max_uploads_per_session) || 20,
+            },
+            tasks: files.length > 0
+                ? [...files].map(f => ({ file: f.name }))
+                : [{ prompt: form.prompt || '(待填写)' }],
+        };
+        let yaml = `name: "${cfg.name}"\nslots: ${cfg.slots}\npools: [${cfg.pools.join(', ')}]\n`;
+        yaml += `timeout_sec: ${cfg.timeout_sec}\nrecipe: ${cfg.recipe}\n\n`;
+        yaml += `defaults:\n  model: "${cfg.defaults.model}"\n`;
+        yaml += `  output_dir: ${cfg.defaults.output_dir}\n`;
+        yaml += `  turns_per_session: ${cfg.defaults.turns_per_session}\n`;
+        yaml += `  max_uploads_per_session: ${cfg.defaults.max_uploads_per_session}\n`;
+        if (cfg.defaults.prompt) {
+            yaml += `  prompt: |\n    ${cfg.defaults.prompt.split('\n').join('\n    ')}\n`;
+        }
+        yaml += `\ntasks:\n`;
+        cfg.tasks.forEach(t => {
+            if (t.file) yaml += `  - file: ${t.file}\n`;
+            else yaml += `  - prompt: "${t.prompt}"\n`;
+        });
+        return yaml;
+    };
+
+    const handleSubmit = async () => {
+        setStatus('提交中...');
+        try {
+            const fd = new FormData();
+            fd.append('name', form.name || '未命名任务');
+            fd.append('model', form.model);
+            fd.append('recipe', form.recipe);
+            fd.append('prompt', form.prompt);
+            fd.append('prompt_template', form.prompt_template);
+            fd.append('slots', form.slots);
+            fd.append('pools', form.pools);
+            fd.append('timeout_sec', form.timeout_sec);
+            fd.append('turns_per_session', form.turns_per_session);
+            fd.append('max_uploads_per_session', form.max_uploads_per_session);
+            fd.append('output_dir', form.output_dir);
+            for (const f of files) {
+                fd.append('files', f);
+            }
+            const result = await API.post('/api/jobs', fd);
+            setStatus(`任务已创建: ${result.job_id}`);
+
+            if (confirm('任务已创建，是否立即启动？')) {
+                await API.post(`/api/jobs/${result.job_id}/start?config_path=${encodeURIComponent(result.config_path)}`, new FormData());
+                setStatus(`任务已启动: ${result.job_id}`);
+            }
+        } catch (e) {
+            setStatus(`失败: ${e.message}`);
+        }
+    };
+
+    return (
+        <div className="max-w-4xl mx-auto p-6">
+            {/* 模式切换 */}
+            <div className="flex gap-2 mb-6">
+                <button onClick={() => setMode('form')}
+                    className={`px-4 py-2 rounded text-sm ${mode === 'form' ? 'bg-blue-500 text-white' : 'bg-gray-200'}`}>
+                    表单模式
+                </button>
+                <button onClick={() => { setMode('yaml'); setYamlContent(generateYaml()); }}
+                    className={`px-4 py-2 rounded text-sm ${mode === 'yaml' ? 'bg-blue-500 text-white' : 'bg-gray-200'}`}>
+                    YAML 模式
+                </button>
+            </div>
+
+            {mode === 'form' ? (
+                <div className="space-y-4 bg-white rounded-lg shadow p-6">
+                    {/* 基本信息 */}
+                    <div className="grid grid-cols-2 gap-4">
+                        <div>
+                            <label className="block text-sm font-medium text-gray-700 mb-1">任务名称</label>
+                            <input type="text" value={form.name} onChange={e => updateForm('name', e.target.value)}
+                                className="w-full border rounded px-3 py-2 text-sm" placeholder="如：论文数据提取" />
+                        </div>
+                        <div>
+                            <label className="block text-sm font-medium text-gray-700 mb-1">模型</label>
+                            <input type="text" value={form.model} onChange={e => updateForm('model', e.target.value)}
+                                className="w-full border rounded px-3 py-2 text-sm" placeholder="如：Claude Sonnet 4.6 Thinking"
+                                list="model-list" />
+                            <datalist id="model-list">
+                                {models.map(m => <option key={m.name} value={m.name}>{m.name} (标准:{m.standard_cost} 高级:{m.premium_cost})</option>)}
+                            </datalist>
+                        </div>
+                    </div>
+
+                    <div className="grid grid-cols-3 gap-4">
+                        <div>
+                            <label className="block text-sm font-medium text-gray-700 mb-1">Recipe</label>
+                            <select value={form.recipe} onChange={e => updateForm('recipe', e.target.value)}
+                                className="w-full border rounded px-3 py-2 text-sm">
+                                <option value="upload_and_process">upload_and_process</option>
+                                <option value="prompt_only">prompt_only</option>
+                                <option value="textbook">textbook</option>
+                            </select>
+                        </div>
+                        <div>
+                            <label className="block text-sm font-medium text-gray-700 mb-1">Slots 数量</label>
+                            <input type="number" min="1" max="10" value={form.slots}
+                                onChange={e => updateForm('slots', e.target.value)}
+                                className="w-full border rounded px-3 py-2 text-sm" />
+                        </div>
+                        <div>
+                            <label className="block text-sm font-medium text-gray-700 mb-1">Pool 编号（逗号分隔）</label>
+                            <input type="text" value={form.pools} onChange={e => updateForm('pools', e.target.value)}
+                                className="w-full border rounded px-3 py-2 text-sm" placeholder="0,1,2" />
+                        </div>
+                    </div>
+
+                    {/* Prompt 模板选择 */}
+                    {templates.length > 0 && (
+                        <div>
+                            <label className="block text-sm font-medium text-gray-700 mb-1">Prompt 模板（可选）</label>
+                            <div className="flex flex-wrap gap-2">
+                                {templates.map(t => (
+                                    <button key={t.name}
+                                        onClick={() => handleTemplateSelect(t.name)}
+                                        className={`px-3 py-1.5 rounded text-xs border transition-colors ${
+                                            form.prompt_template === t.name
+                                                ? 'bg-blue-100 border-blue-300 text-blue-700'
+                                                : 'bg-white border-gray-200 text-gray-600 hover:border-blue-200'
+                                        }`}>
+                                        {t.title}
+                                    </button>
+                                ))}
+                            </div>
+                        </div>
+                    )}
+
+                    {/* Prompt */}
+                    <div>
+                        <label className="block text-sm font-medium text-gray-700 mb-1">
+                            Prompt {form.prompt_template && `(来自模板: ${form.prompt_template})`}
+                        </label>
+                        <textarea value={form.prompt} onChange={e => updateForm('prompt', e.target.value)}
+                            className="w-full border rounded px-3 py-2 text-sm font-mono" rows="8"
+                            placeholder="输入提示词..." />
+                    </div>
+
+                    {/* 会话控制 */}
+                    <div className="grid grid-cols-3 gap-4">
+                        <div>
+                            <label className="block text-sm font-medium text-gray-700 mb-1">超时时间(秒)</label>
+                            <input type="number" value={form.timeout_sec}
+                                onChange={e => updateForm('timeout_sec', e.target.value)}
+                                className="w-full border rounded px-3 py-2 text-sm" />
+                        </div>
+                        <div>
+                            <label className="block text-sm font-medium text-gray-700 mb-1">每会话轮数</label>
+                            <input type="number" value={form.turns_per_session}
+                                onChange={e => updateForm('turns_per_session', e.target.value)}
+                                className="w-full border rounded px-3 py-2 text-sm" />
+                        </div>
+                        <div>
+                            <label className="block text-sm font-medium text-gray-700 mb-1">每会话最大附件数</label>
+                            <input type="number" value={form.max_uploads_per_session}
+                                onChange={e => updateForm('max_uploads_per_session', e.target.value)}
+                                className="w-full border rounded px-3 py-2 text-sm" />
+                        </div>
+                    </div>
+
+                    {/* 文件上传 */}
+                    <div>
+                        <label className="block text-sm font-medium text-gray-700 mb-1">上传文件</label>
+                        <input type="file" multiple onChange={e => setFiles([...e.target.files])}
+                            className="w-full border rounded px-3 py-2 text-sm" />
+                        {files.length > 0 && (
+                            <div className="mt-2 text-sm text-gray-500">
+                                已选择 {files.length} 个文件: {[...files].map(f => f.name).join(', ')}
+                            </div>
+                        )}
+                    </div>
+
+                    {/* 输出目录 */}
+                    <div>
+                        <label className="block text-sm font-medium text-gray-700 mb-1">输出目录（可选）</label>
+                        <input type="text" value={form.output_dir} onChange={e => updateForm('output_dir', e.target.value)}
+                            className="w-full border rounded px-3 py-2 text-sm" placeholder="默认自动生成" />
+                    </div>
+
+                    {/* 提交 */}
+                    <div className="flex justify-between items-center pt-4 border-t">
+                        <span className="text-sm text-gray-500">{status}</span>
+                        <div className="flex gap-2">
+                            <button onClick={() => { setMode('yaml'); setYamlContent(generateYaml()); }}
+                                className="px-4 py-2 bg-gray-200 text-gray-700 rounded text-sm hover:bg-gray-300">
+                                预览 YAML
+                            </button>
+                            <button onClick={handleSubmit}
+                                className="px-6 py-2 bg-blue-500 text-white rounded text-sm hover:bg-blue-600 font-medium">
+                                创建并启动
+                            </button>
+                        </div>
+                    </div>
+                </div>
+            ) : (
+                <div className="bg-white rounded-lg shadow p-6">
+                    <textarea value={yamlContent} onChange={e => setYamlContent(e.target.value)}
+                        className="w-full border rounded px-3 py-2 text-sm font-mono" rows="25"
+                        placeholder="粘贴或编辑 YAML 配置..." />
+                    <div className="flex justify-between items-center mt-4">
+                        <span className="text-sm text-gray-500">{status}</span>
+                        <button onClick={() => setMode('form')}
+                            className="px-4 py-2 bg-gray-200 text-gray-700 rounded text-sm hover:bg-gray-300">
+                            返回表单
+                        </button>
+                    </div>
+                </div>
+            )}
+        </div>
+    );
+}
+
+// ═══════════════════════════════════════════
+// 页面：模板管理
+// ═══════════════════════════════════════════
+
+function TemplatesPage() {
+    const [templates, setTemplates] = useState([]);
+    const [selected, setSelected] = useState(null);
+    const [editing, setEditing] = useState(false);
+    const [editForm, setEditForm] = useState({ name: '', title: '', description: '', prompt: '', recipe: 'upload_and_process' });
+
+    const refresh = async () => {
+        try {
+            const data = await API.get('/api/templates');
+            setTemplates(data.templates || []);
+        } catch (e) { console.error(e); }
+    };
+
+    useEffect(() => { refresh(); }, []);
+
+    const startEdit = (t) => {
+        setEditForm({
+            name: t?.name || '',
+            title: t?.title || '',
+            description: t?.description || '',
+            prompt: t?.prompt || '',
+            recipe: t?.recipe || 'upload_and_process',
+        });
+        setEditing(true);
+    };
+
+    const saveTemplate = async () => {
+        try {
+            const fd = new FormData();
+            Object.entries(editForm).forEach(([k, v]) => fd.append(k, v));
+            await API.post('/api/templates', fd);
+            setEditing(false);
+            refresh();
+        } catch (e) { alert(`保存失败: ${e.message}`); }
+    };
+
+    const deleteTemplate = async (name) => {
+        if (!confirm(`确定删除模板 "${name}"？`)) return;
+        try {
+            await API.del(`/api/templates/${name}`);
+            setSelected(null);
+            refresh();
+        } catch (e) { alert(`删除失败: ${e.message}`); }
+    };
+
+    return (
+        <div className="max-w-4xl mx-auto p-6">
+            <div className="flex justify-between items-center mb-4">
+                <h2 className="text-lg font-bold">Prompt 模板库</h2>
+                <button onClick={() => startEdit(null)} className="px-4 py-2 bg-blue-500 text-white rounded text-sm">
+                    + 新建模板
+                </button>
+            </div>
+
+            {editing ? (
+                <div className="bg-white rounded-lg shadow p-6 space-y-4 fade-in">
+                    <div className="grid grid-cols-2 gap-4">
+                        <div>
+                            <label className="block text-sm font-medium text-gray-700 mb-1">模板 ID（英文）</label>
+                            <input type="text" value={editForm.name} onChange={e => setEditForm({...editForm, name: e.target.value})}
+                                className="w-full border rounded px-3 py-2 text-sm" placeholder="如 literature_extraction" />
+                        </div>
+                        <div>
+                            <label className="block text-sm font-medium text-gray-700 mb-1">显示标题</label>
+                            <input type="text" value={editForm.title} onChange={e => setEditForm({...editForm, title: e.target.value})}
+                                className="w-full border rounded px-3 py-2 text-sm" placeholder="如：文献数据提取" />
+                        </div>
+                    </div>
+                    <div>
+                        <label className="block text-sm font-medium text-gray-700 mb-1">描述</label>
+                        <input type="text" value={editForm.description} onChange={e => setEditForm({...editForm, description: e.target.value})}
+                            className="w-full border rounded px-3 py-2 text-sm" />
+                    </div>
+                    <div>
+                        <label className="block text-sm font-medium text-gray-700 mb-1">Prompt 内容</label>
+                        <textarea value={editForm.prompt} onChange={e => setEditForm({...editForm, prompt: e.target.value})}
+                            className="w-full border rounded px-3 py-2 text-sm font-mono" rows="12" />
+                    </div>
+                    <div className="flex gap-2">
+                        <button onClick={saveTemplate} className="px-4 py-2 bg-blue-500 text-white rounded text-sm">保存</button>
+                        <button onClick={() => setEditing(false)} className="px-4 py-2 bg-gray-200 rounded text-sm">取消</button>
+                    </div>
+                </div>
+            ) : (
+                <div className="grid grid-cols-2 gap-4">
+                    {templates.map(t => (
+                        <div key={t.name} className="bg-white rounded-lg shadow p-4 hover:shadow-md transition-shadow cursor-pointer"
+                            onClick={() => setSelected(selected === t.name ? null : t.name)}>
+                            <div className="flex justify-between items-start">
+                                <div>
+                                    <h3 className="font-medium">{t.title}</h3>
+                                    <p className="text-sm text-gray-500 mt-1">{t.description}</p>
+                                </div>
+                                <span className="text-xs bg-gray-100 px-2 py-1 rounded font-mono">{t.name}</span>
+                            </div>
+                            {selected === t.name && (
+                                <div className="mt-3 pt-3 border-t fade-in">
+                                    <pre className="text-xs bg-gray-50 p-2 rounded overflow-auto max-h-40 whitespace-pre-wrap">
+                                        {t.prompt}
+                                    </pre>
+                                    <div className="flex gap-2 mt-2">
+                                        <button onClick={e => { e.stopPropagation(); startEdit(t); }}
+                                            className="text-xs px-2 py-1 bg-blue-100 text-blue-700 rounded">编辑</button>
+                                        <button onClick={e => { e.stopPropagation(); deleteTemplate(t.name); }}
+                                            className="text-xs px-2 py-1 bg-red-100 text-red-700 rounded">删除</button>
+                                    </div>
+                                </div>
+                            )}
+                        </div>
+                    ))}
+                </div>
+            )}
+        </div>
+    );
+}
+
+// ═══════════════════════════════════════════
+// 页面：实时日志
+// ═══════════════════════════════════════════
+
+function LogsPage() {
+    const [logs, setLogs] = useState([]);
+    const [connected, setConnected] = useState(false);
+    const [filter, setFilter] = useState('');
+    const logEndRef = useRef(null);
+    const wsRef = useRef(null);
+
+    useEffect(() => {
+        const proto = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
+        const ws = new WebSocket(`${proto}//${window.location.host}/ws/logs`);
+        wsRef.current = ws;
+
+        ws.onopen = () => setConnected(true);
+        ws.onclose = () => setConnected(false);
+        ws.onmessage = (e) => {
+            try {
+                const data = JSON.parse(e.data);
+                if (data.type === 'log') {
+                    setLogs(prev => {
+                        const newLogs = [...prev, data];
+                        return newLogs.length > 1000 ? newLogs.slice(-500) : newLogs;
+                    });
+                }
+            } catch {}
+        };
+
+        return () => ws.close();
+    }, []);
+
+    useEffect(() => {
+        logEndRef.current?.scrollIntoView({ behavior: 'smooth' });
+    }, [logs]);
+
+    const filteredLogs = filter
+        ? logs.filter(l => l.message.toLowerCase().includes(filter.toLowerCase()))
+        : logs;
+
+    return (
+        <div className="p-4 h-[calc(100vh-120px)] flex flex-col">
+            <div className="flex justify-between items-center mb-2">
+                <div className="flex items-center gap-2">
+                    <span className={`w-2 h-2 rounded-full ${connected ? 'bg-green-500' : 'bg-red-500'}`} />
+                    <span className="text-sm text-gray-500">{connected ? '已连接' : '断开连接'}</span>
+                    <span className="text-sm text-gray-400">({logs.length} 条日志)</span>
+                </div>
+                <div className="flex gap-2">
+                    <input type="text" value={filter} onChange={e => setFilter(e.target.value)}
+                        className="border rounded px-3 py-1 text-sm" placeholder="搜索日志..." />
+                    <button onClick={() => setLogs([])} className="text-sm text-gray-500 hover:text-gray-700">清空</button>
+                </div>
+            </div>
+            <div className="flex-1 bg-gray-900 rounded-lg overflow-y-auto p-3 log-container">
+                {filteredLogs.map((l, i) => (
+                    <div key={i} className={`log-${l.level} py-0.5`}>
+                        <span className="text-gray-500">{l.timestamp?.split('T')[1]?.split('.')[0] || ''}</span>
+                        {' '}{l.message}
+                    </div>
+                ))}
+                <div ref={logEndRef} />
+            </div>
+        </div>
+    );
+}
+
+// ═══════════════════════════════════════════
+// 主应用
+// ═══════════════════════════════════════════
+
+function App() {
+    const [tab, setTab] = useState('jobs');
+    const [credits, setCredits] = useState(null);
+
+    useEffect(() => {
+        const fetchCredits = async () => {
+            try {
+                const data = await API.get('/api/credits');
+                setCredits(data);
+            } catch {}
+        };
+        fetchCredits();
+        const t = setInterval(fetchCredits, 10000);
+        return () => clearInterval(t);
+    }, []);
+
+    return (
+        <div className="min-h-screen">
+            {/* 顶栏 */}
+            <div className="bg-white shadow-sm border-b">
+                <div className="max-w-7xl mx-auto px-4 py-3 flex justify-between items-center">
+                    <h1 className="text-lg font-bold text-gray-800">Aizex 批量任务面板</h1>
+                    <CreditBar credits={credits} />
+                </div>
+            </div>
+
+            {/* 标签页 */}
+            <Tabs active={tab} onChange={setTab} />
+
+            {/* 内容 */}
+            <div>
+                {tab === 'jobs' && <JobsPage />}
+                {tab === 'create' && <CreatePage />}
+                {tab === 'templates' && <TemplatesPage />}
+                {tab === 'logs' && <LogsPage />}
+            </div>
+        </div>
+    );
+}
+
+ReactDOM.createRoot(document.getElementById('root')).render(<App />);
+</script>
+</body>
+</html>
