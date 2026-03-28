@@ -65,6 +65,9 @@ _running_jobs: Dict[str, "RunningJob"] = {}
 # WebSocket 日志订阅者
 _ws_clients: List[WebSocket] = []
 
+# 预检缓存
+_preflight_data: Dict = {"ready": False, "credits": None, "models": [], "timestamp": 0}
+
 
 # 日志广播 handler
 class WebSocketLogHandler(logging.Handler):
@@ -179,57 +182,68 @@ async def list_jobs():
     for rj in _running_jobs.values():
         jobs.append(rj.to_dict())
 
-    # 历史 job（从 JOBS_DIR 扫描）
-    for job_dir in sorted(JOBS_DIR.iterdir()):
-        if not job_dir.is_dir():
-            continue
-        config_file = job_dir / "job_config.json"
-        if not config_file.exists():
-            config_file = job_dir / "job_config.yaml"
-            if not config_file.exists():
-                continue
-        job_id = job_dir.name
-        if job_id in _running_jobs:
-            continue
-        try:
-            with open(config_file, encoding="utf-8") as f:
-                if str(config_file).endswith(".yaml"):
-                    import yaml
+    # 历史 job：扫描 JOBS_DIR + 用户最近的输出目录
+    scan_dirs = [JOBS_DIR]
+    for extra in ["batch_output", "batch_test"]:
+        extra_dir = Path.home() / extra
+        if extra_dir.exists():
+            scan_dirs.append(extra_dir)
 
-                    config_data = yaml.safe_load(f)
-                else:
-                    config_data = json.load(f)
-            # 读取 history
-            history_file = job_dir / "history.jsonl"
-            records = []
-            if history_file.exists():
-                with open(history_file, encoding="utf-8") as f:
-                    for line in f:
-                        line = line.strip()
-                        if line:
-                            records.append(json.loads(line))
-            jobs.append(
-                {
-                    "job_id": job_id,
-                    "name": config_data.get("name", "untitled"),
-                    "status": "completed",
-                    "model": config_data.get("model", ""),
-                    "recipe": config_data.get("recipe", ""),
-                    "total_tasks": len(
-                        config_data.get("tasks", config_data.get("files", []))
-                    ),
-                    "completed_tasks": sum(
-                        1 for r in records if r.get("status") == "success"
-                    ),
-                    "failed_tasks": sum(
-                        1 for r in records if r.get("status") == "failed"
-                    ),
-                    "config_path": str(config_file),
-                    "output_dir": str(job_dir),
-                }
-            )
-        except Exception as e:
-            logger.warning(f"读取 job {job_id} 失败: {e}")
+    seen_ids = set(_running_jobs.keys())
+    for scan_dir in scan_dirs:
+        for job_dir in sorted(scan_dir.iterdir(), reverse=True):
+            if not job_dir.is_dir():
+                continue
+            config_file = None
+            for name in ["job_config.yaml", "job_config.json"]:
+                if (job_dir / name).exists():
+                    config_file = job_dir / name
+                    break
+            if not config_file:
+                continue
+            job_id = job_dir.name
+            if job_id in seen_ids:
+                continue
+            seen_ids.add(job_id)
+            try:
+                with open(config_file, encoding="utf-8") as f:
+                    if str(config_file).endswith(".yaml"):
+                        import yaml
+
+                        config_data = yaml.safe_load(f)
+                    else:
+                        config_data = json.load(f)
+                # 读取 history
+                history_file = job_dir / "history.jsonl"
+                records = []
+                if history_file.exists():
+                    with open(history_file, encoding="utf-8") as f:
+                        for line in f:
+                            line = line.strip()
+                            if line:
+                                records.append(json.loads(line))
+                jobs.append(
+                    {
+                        "job_id": job_id,
+                        "name": config_data.get("name", "untitled"),
+                        "status": "completed",
+                        "model": config_data.get("model", ""),
+                        "recipe": config_data.get("recipe", ""),
+                        "total_tasks": len(
+                            config_data.get("tasks", config_data.get("files", []))
+                        ),
+                        "completed_tasks": sum(
+                            1 for r in records if r.get("status") == "success"
+                        ),
+                        "failed_tasks": sum(
+                            1 for r in records if r.get("status") == "failed"
+                        ),
+                        "config_path": str(config_file),
+                        "output_dir": str(job_dir),
+                    }
+                )
+            except Exception as e:
+                logger.warning(f"读取 job {job_id} 失败: {e}")
 
     return {"jobs": jobs}
 
@@ -658,7 +672,9 @@ async def api_get_credits():
     for rj in _running_jobs.values():
         if rj.runner and hasattr(rj.runner, "credit_monitor"):
             return rj.runner.credit_monitor.to_dict()
-    return {"status": "无运行中的 job，积分信息不可用", "is_paused": False}
+    if _preflight_data.get("credits"):
+        return _preflight_data["credits"]
+    return {"status": "未初始化，请先运行预检", "is_paused": False}
 
 
 @app.get("/api/models")
@@ -677,7 +693,56 @@ async def api_list_models():
                     for c in costs.values()
                 ]
             }
-    return {"models": [], "message": "需要至少运行一个 job 才能获取模型列表"}
+    if _preflight_data.get("models"):
+        return {"models": _preflight_data["models"]}
+    return {"models": []}
+
+
+@app.post("/api/preflight")
+async def preflight(pool_id: int = Form(0)):
+    """预检：启动一个临时 slot，加载模型列表和积分信息，然后关闭。
+
+    用于：
+    1. 验证号池可用
+    2. 获取模型列表和积分消耗信息
+    3. 前端初始化时调用一次
+    """
+    from src.batch.credits import CreditMonitor
+    from src.batch.engine import SlotPool
+
+    monitor = CreditMonitor()
+
+    try:
+        pool = SlotPool(num_slots=1, pool_indices=[pool_id])
+        await pool.start()
+
+        service = pool.get(0)
+        if service:
+            await monitor.load_model_costs(service)
+            await monitor.refresh_credits(service)
+
+        await pool.stop()
+
+        _preflight_data["credits"] = monitor.to_dict()
+        _preflight_data["models"] = [
+            {
+                "name": c.name,
+                "standard_cost": c.standard_cost,
+                "premium_cost": c.premium_cost,
+            }
+            for c in monitor._model_costs.values()
+        ]
+        _preflight_data["ready"] = True
+        _preflight_data["timestamp"] = time.time()
+
+        return {
+            "status": "ok",
+            "credits": _preflight_data["credits"],
+            "models": _preflight_data["models"],
+            "pool_id": pool_id,
+        }
+    except Exception as e:
+        return {"status": "error", "error": str(e)}
 
 
 # ═══════════════════════════════════════════

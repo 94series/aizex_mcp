@@ -298,7 +298,7 @@ async def recipe_upload_and_process(
 
                     if upload_result.success:
                         upload_success = True
-                        await asyncio.sleep(2)
+                        await asyncio.sleep(5)
                         logger.info(
                             f"[Slot {slot_id}] File upload verified successfully"
                         )
@@ -939,13 +939,20 @@ class JobRunner:
                 # 在调用 recipe_fn 之前记录状态
                 logger.debug(f"[Slot {slot_id}] Before recipe_fn call")
 
+                # ── recipe 调用（自动检测） ──
+                actual_recipe = recipe_fn
+                # upload_and_process 但无文件 → 自动降级为 prompt_only
+                if actual_recipe == recipe_upload_and_process and task.file_count == 0:
+                    actual_recipe = recipe_prompt_only
+                    logger.info(f"[Slot {slot_id}] 任务无文件，自动降级为 prompt_only")
+
                 # textbook 有自己的会话管理，不传 skip_setup
-                if recipe_fn == recipe_textbook:
-                    record = await recipe_fn(
+                if actual_recipe == recipe_textbook:
+                    record = await actual_recipe(
                         service, task, prompt, self.config, self.history
                     )
                 else:
-                    record = await recipe_fn(
+                    record = await actual_recipe(
                         service,
                         task,
                         prompt,
