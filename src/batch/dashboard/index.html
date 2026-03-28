@@ -93,14 +93,24 @@ function Tabs({ active, onChange }) {
 }
 
 // ═══════════════════════════════════════════
-// 组件：积分状态栏
+// 组件：积分状态栏（修复 4：支持 preflight + 预检按钮）
 // ═══════════════════════════════════════════
 
-function CreditBar({ credits }) {
+function CreditBar({ credits, onPreflight }) {
     if (!credits) return null;
-    // 当无运行中 job 时，credits 为 {status: "...", is_paused: false}
+    // 未初始化时显示初始化按钮
     if (!credits.status || typeof credits.status === 'string') {
-        return <span className="text-xs text-gray-400">积分: 暂无数据</span>;
+        return (
+            <div className="flex items-center gap-2">
+                <span className="text-xs text-gray-400">积分: 暂无数据</span>
+                {onPreflight && (
+                    <button onClick={onPreflight}
+                        className="text-xs px-2 py-1 bg-blue-100 text-blue-600 rounded hover:bg-blue-200">
+                        初始化
+                    </button>
+                )}
+            </div>
+        );
     }
     const s = credits.status;
     const stdPct = s.standard_total > 0 ? ((s.standard_remaining / s.standard_total) * 100) : 0;
@@ -108,22 +118,22 @@ function CreditBar({ credits }) {
     return (
         <div className="flex items-center gap-6 text-sm">
             <div className="flex items-center gap-2">
-                <span className="text-gray-500">标准积分:</span>
-                <div className="w-32 h-2 bg-gray-200 rounded-full overflow-hidden">
+                <span className="text-gray-500">标准:</span>
+                <div className="w-24 h-2 bg-gray-200 rounded-full overflow-hidden">
                     <div className={`h-full rounded-full transition-all ${stdPct < 20 ? 'bg-red-500' : 'bg-blue-500'}`}
                          style={{width: `${stdPct}%`}} />
                 </div>
-                <span className="font-mono">{(s.standard_remaining || 0).toFixed(1)}/{s.standard_total}</span>
+                <span className="font-mono text-xs">{(s.standard_remaining || 0).toFixed(1)}/{s.standard_total}</span>
             </div>
             <div className="flex items-center gap-2">
-                <span className="text-gray-500">高级积分:</span>
-                <div className="w-32 h-2 bg-gray-200 rounded-full overflow-hidden">
+                <span className="text-gray-500">高级:</span>
+                <div className="w-24 h-2 bg-gray-200 rounded-full overflow-hidden">
                     <div className={`h-full rounded-full transition-all ${prePct < 20 ? 'bg-red-500' : 'bg-purple-500'}`}
                          style={{width: `${prePct}%`}} />
                 </div>
-                <span className="font-mono">{(s.premium_remaining || 0).toFixed(1)}/{s.premium_total}</span>
+                <span className="font-mono text-xs">{(s.premium_remaining || 0).toFixed(1)}/{s.premium_total}</span>
             </div>
-            {credits.is_paused && <span className="text-yellow-600 font-medium">积分不足已暂停</span>}
+            {credits.is_paused && <span className="text-yellow-600 text-xs font-medium">已暂停</span>}
         </div>
     );
 }
@@ -158,9 +168,7 @@ function JobsPage() {
 
     const startJob = async (jobId, configPath) => {
         try {
-            const fd = new FormData();
-            if (configPath) fd.append('config_path', configPath);
-            await API.post(`/api/jobs/${jobId}/start?config_path=${encodeURIComponent(configPath || '')}`, fd);
+            await API.post(`/api/jobs/${jobId}/start?config_path=${encodeURIComponent(configPath || '')}`, new FormData());
             refresh();
         } catch (e) { alert(`启动失败: ${e.message}`); }
     };
@@ -187,6 +195,14 @@ function JobsPage() {
         } catch (e) { alert(`获取失败: ${e.message}`); }
     };
 
+    // 从 job_id 解析创建时间（格式: YYYYMMDD_HHMMSS_xxx）
+    const parseJobTime = (jobId) => {
+        if (!jobId) return '';
+        const m = jobId.match(/^(\d{4})(\d{2})(\d{2})_(\d{2})(\d{2})(\d{2})/);
+        if (!m) return '';
+        return `${m[1]}-${m[2]}-${m[3]} ${m[4]}:${m[5]}`;
+    };
+
     return (
         <div className="flex h-[calc(100vh-120px)]">
             {/* 左侧：Job 列表 */}
@@ -208,6 +224,11 @@ function JobsPage() {
                         <div className="text-xs text-gray-500 mt-1">
                             {job.model && <span className="mr-2">{job.model}</span>}
                             <span>{job.completed_tasks || 0}/{job.total_tasks || '?'} 完成</span>
+                            {job.failed_tasks > 0 && <span className="text-red-400 ml-2">{job.failed_tasks} 失败</span>}
+                        </div>
+                        {/* 修复 3：显示创建时间 */}
+                        <div className="text-xs text-gray-400 mt-0.5">
+                            {parseJobTime(job.job_id)}
                         </div>
                         <div className="flex gap-1 mt-2">
                             {(job.status === 'created' || job.status === 'completed' || job.status === 'failed' || job.status === 'stopped') && (
@@ -314,23 +335,23 @@ function JobsPage() {
 }
 
 // ═══════════════════════════════════════════
-// 页面：创建任务
+// 页面：创建任务（修复 2：去掉 Recipe，增强任务列表）
 // ═══════════════════════════════════════════
 
 function CreatePage() {
     const [mode, setMode] = useState('form');
     const [form, setForm] = useState({
-        name: '', model: '', recipe: 'upload_and_process', prompt: '',
+        name: '', model: '', prompt: '',
         prompt_template: '', slots: 1, pools: '0', timeout_sec: 300,
         turns_per_session: 10, max_uploads_per_session: 20,
         output_dir: '',
     });
-    const [files, setFiles] = useState([]);
-    const [tasks, setTasks] = useState([]);  // [{file: File|null, prompt: '', model: '', output_name: ''}]
+    const [tasks, setTasks] = useState([]);  // [{id, file: File|null, prompt: '', model: '', output_name: ''}]
     const [yamlContent, setYamlContent] = useState('');
     const [templates, setTemplates] = useState([]);
     const [models, setModels] = useState([]);
     const [status, setStatus] = useState('');
+    const fileInputRef = useRef(null);
 
     useEffect(() => {
         API.get('/api/templates').then(d => setTemplates(d.templates || [])).catch(() => {});
@@ -344,7 +365,6 @@ function CreatePage() {
         if (t) {
             updateForm('prompt_template', tmplName);
             updateForm('prompt', t.prompt);
-            updateForm('recipe', t.recipe || 'upload_and_process');
         }
     };
 
@@ -368,7 +388,6 @@ function CreatePage() {
 
     const handleFileUpload = (e) => {
         const newFiles = [...e.target.files];
-        setFiles(prev => [...prev, ...newFiles]);
         newFiles.forEach(f => {
             setTasks(prev => [...prev, {
                 id: Date.now() + Math.random(),
@@ -378,6 +397,8 @@ function CreatePage() {
                 output_name: '',
             }]);
         });
+        // 清空 file input 以便重复选择同一文件
+        e.target.value = '';
     };
 
     const generateYaml = () => {
@@ -386,7 +407,7 @@ function CreatePage() {
             slots: parseInt(form.slots) || 1,
             pools: form.pools.split(',').map(p => parseInt(p.trim())).filter(n => !isNaN(n)),
             timeout_sec: parseInt(form.timeout_sec) || 300,
-            recipe: form.recipe,
+            recipe: 'upload_and_process',
             defaults: {
                 model: form.model,
                 prompt: form.prompt,
@@ -394,18 +415,8 @@ function CreatePage() {
                 turns_per_session: parseInt(form.turns_per_session) || 10,
                 max_uploads_per_session: parseInt(form.max_uploads_per_session) || 20,
             },
-            tasks: tasks.length > 0
-                ? tasks.map(t => {
-                    const task = {};
-                    if (t.file) task.file = t.file.name;
-                    if (t.prompt) task.prompt = t.prompt;
-                    if (t.model) task.model = t.model;
-                    if (t.output_name) task.output_name = t.output_name;
-                    if (!task.file && !task.prompt) task.prompt = form.prompt || '(待填写)';
-                    return task;
-                })
-                : [{ prompt: form.prompt || '(待填写)' }],
         };
+
         let yaml = `name: "${cfg.name}"\nslots: ${cfg.slots}\npools: [${cfg.pools.join(', ')}]\n`;
         yaml += `timeout_sec: ${cfg.timeout_sec}\nrecipe: ${cfg.recipe}\n\n`;
         yaml += `defaults:\n  model: "${cfg.defaults.model}"\n`;
@@ -415,20 +426,22 @@ function CreatePage() {
         if (cfg.defaults.prompt) {
             yaml += `  prompt: |\n    ${cfg.defaults.prompt.split('\n').join('\n    ')}\n`;
         }
+
         yaml += `\ntasks:\n`;
-        cfg.tasks.forEach(t => {
-            const parts = [];
-            if (t.file) parts.push(`file: ${t.file}`);
-            if (t.prompt) parts.push(`prompt: "${t.prompt.replace(/"/g, '\\"').split('\\n')[0]}..."`);
-            if (t.model) parts.push(`model: "${t.model}"`);
-            if (t.output_name) parts.push(`output_name: "${t.output_name}"`);
-            if (parts.length <= 1) {
-                yaml += `  - ${parts[0] || 'prompt: "(待填写)"'}\n`;
-            } else {
+        if (tasks.length > 0) {
+            tasks.forEach(t => {
+                const parts = [];
+                if (t.file) parts.push(`file: ${t.file.name}`);
+                if (t.prompt) parts.push(`prompt: "${t.prompt.replace(/"/g, '\\"').split('\n')[0]}"`);
+                if (t.model) parts.push(`model: "${t.model}"`);
+                if (t.output_name) parts.push(`output_name: "${t.output_name}"`);
+                if (parts.length === 0) parts.push(`prompt: "${cfg.defaults.prompt?.split('\n')[0] || '(待填写)'}"`);
                 yaml += `  - ${parts[0]}\n`;
                 parts.slice(1).forEach(p => { yaml += `    ${p}\n`; });
-            }
-        });
+            });
+        } else {
+            yaml += `  - prompt: "${cfg.defaults.prompt?.split('\n')[0] || '(待填写)'}"\n`;
+        }
         return yaml;
     };
 
@@ -438,7 +451,7 @@ function CreatePage() {
             const fd = new FormData();
             fd.append('name', form.name || '未命名任务');
             fd.append('model', form.model);
-            fd.append('recipe', form.recipe);
+            fd.append('recipe', 'upload_and_process');
             fd.append('prompt', form.prompt);
             fd.append('prompt_template', form.prompt_template);
             fd.append('slots', form.slots);
@@ -448,19 +461,13 @@ function CreatePage() {
             fd.append('max_uploads_per_session', form.max_uploads_per_session);
             fd.append('output_dir', form.output_dir);
 
-            // 上传所有任务中的文件
+            // 上传任务中的文件
             const taskFiles = tasks.filter(t => t.file).map(t => t.file);
             for (const f of taskFiles) {
                 fd.append('files', f);
             }
-            // 如果没有 task 但有直接上传的 files
-            if (taskFiles.length === 0) {
-                for (const f of files) {
-                    fd.append('files', f);
-                }
-            }
 
-            // 传递 tasks 元数据（JSON 序列化）
+            // 传递 tasks 元数据
             if (tasks.length > 0) {
                 fd.append('tasks_meta', JSON.stringify(tasks.map(t => ({
                     filename: t.file ? t.file.name : null,
@@ -516,16 +523,8 @@ function CreatePage() {
                         </div>
                     </div>
 
-                    <div className="grid grid-cols-3 gap-4">
-                        <div>
-                            <label className="block text-sm font-medium text-gray-700 mb-1">Recipe</label>
-                            <select value={form.recipe} onChange={e => updateForm('recipe', e.target.value)}
-                                className="w-full border rounded px-3 py-2 text-sm">
-                                <option value="upload_and_process">upload_and_process</option>
-                                <option value="prompt_only">prompt_only</option>
-                                <option value="textbook">textbook</option>
-                            </select>
-                        </div>
+                    {/* Slots + Pools */}
+                    <div className="grid grid-cols-2 gap-4">
                         <div>
                             <label className="block text-sm font-medium text-gray-700 mb-1">Slots 数量</label>
                             <input type="number" min="1" max="10" value={form.slots}
@@ -596,57 +595,53 @@ function CreatePage() {
                         <div className="flex justify-between items-center mb-2">
                             <label className="block text-sm font-medium text-gray-700">任务列表</label>
                             <div className="flex gap-2">
-                                <label className="text-xs px-3 py-1 bg-blue-100 text-blue-700 rounded cursor-pointer hover:bg-blue-200">
+                                <label className="text-xs px-3 py-1.5 bg-blue-100 text-blue-700 rounded cursor-pointer hover:bg-blue-200">
                                     + 上传文件
-                                    <input type="file" multiple className="hidden" onChange={handleFileUpload} />
+                                    <input type="file" multiple className="hidden" onChange={handleFileUpload} ref={fileInputRef} />
                                 </label>
                                 <button onClick={() => addTask()}
-                                    className="text-xs px-3 py-1 bg-green-100 text-green-700 rounded hover:bg-green-200">
+                                    className="text-xs px-3 py-1.5 bg-green-100 text-green-700 rounded hover:bg-green-200">
                                     + 纯文本任务
                                 </button>
                             </div>
                         </div>
 
                         {tasks.length === 0 ? (
-                            <div className="border-2 border-dashed border-gray-200 rounded-lg p-6 text-center text-sm text-gray-400">
-                                点击上方按钮添加任务。上传文件会自动创建对应任务。
-                                <br/>如果不添加任务，将使用上面的 Prompt 创建单个任务。
+                            <div className="border-2 border-dashed border-gray-200 rounded-lg p-8 text-center text-sm text-gray-400">
+                                点击上方按钮添加任务。上传文件会自动为每个文件创建一个任务。
+                                <br/>不添加任务时，将使用默认 Prompt 创建单个任务。
                             </div>
                         ) : (
-                            <div className="space-y-2 max-h-80 overflow-y-auto">
+                            <div className="space-y-2 max-h-96 overflow-y-auto">
                                 {tasks.map((t, idx) => (
                                     <div key={t.id} className="border rounded p-3 bg-gray-50 text-sm">
                                         <div className="flex justify-between items-start mb-2">
-                                            <span className="text-xs text-gray-500">任务 {idx + 1}</span>
+                                            <span className="text-xs font-medium text-gray-500">
+                                                任务 {idx + 1} {t.file ? `— ${t.file.name}` : '— 纯文本'}
+                                            </span>
                                             <button onClick={() => removeTask(t.id)}
                                                 className="text-xs text-red-400 hover:text-red-600">删除</button>
                                         </div>
-                                        <div className="grid grid-cols-2 gap-2">
-                                            <div>
-                                                <span className="text-xs text-gray-500">文件：</span>
-                                                <span className="text-xs font-mono">{t.file ? t.file.name : '（无）'}</span>
-                                            </div>
-                                            <div>
-                                                <input type="text" value={t.output_name}
-                                                    onChange={e => updateTask(t.id, 'output_name', e.target.value)}
-                                                    className="w-full border rounded px-2 py-1 text-xs"
-                                                    placeholder="输出文件名（可选）" />
-                                            </div>
+                                        <div className="grid grid-cols-2 gap-2 mb-1">
+                                            <input type="text" value={t.output_name}
+                                                onChange={e => updateTask(t.id, 'output_name', e.target.value)}
+                                                className="w-full border rounded px-2 py-1 text-xs"
+                                                placeholder="输出文件名（可选，默认用文件名）" />
+                                            <input type="text" value={t.model}
+                                                onChange={e => updateTask(t.id, 'model', e.target.value)}
+                                                className="w-full border rounded px-2 py-1 text-xs"
+                                                placeholder="自定义模型（留空用默认）" list="model-list" />
                                         </div>
                                         <textarea value={t.prompt}
                                             onChange={e => updateTask(t.id, 'prompt', e.target.value)}
-                                            className="w-full border rounded px-2 py-1 text-xs font-mono mt-1"
-                                            rows="2" placeholder="自定义 prompt（留空则用默认 prompt）" />
-                                        <input type="text" value={t.model}
-                                            onChange={e => updateTask(t.id, 'model', e.target.value)}
-                                            className="w-full border rounded px-2 py-1 text-xs mt-1"
-                                            placeholder="自定义模型（留空则用默认模型）" list="model-list" />
+                                            className="w-full border rounded px-2 py-1 text-xs font-mono"
+                                            rows="2" placeholder="自定义 Prompt（留空用默认 Prompt）" />
                                     </div>
                                 ))}
                             </div>
                         )}
                         <div className="mt-1 text-xs text-gray-400">
-                            共 {tasks.length} 个任务，其中 {tasks.filter(t => t.file).length} 个有文件
+                            共 {tasks.length} 个任务，{tasks.filter(t => t.file).length} 个有文件，{tasks.filter(t => !t.file).length} 个纯文本
                         </div>
                     </div>
 
@@ -811,37 +806,12 @@ function TemplatesPage() {
 }
 
 // ═══════════════════════════════════════════
-// 页面：实时日志
+// 页面：实时日志（修复 1：不再自己创建 WebSocket）
 // ═══════════════════════════════════════════
 
-function LogsPage() {
-    const [logs, setLogs] = useState([]);
-    const [connected, setConnected] = useState(false);
+function LogsPage({ logs, setLogs, connected }) {
     const [filter, setFilter] = useState('');
     const logEndRef = useRef(null);
-    const wsRef = useRef(null);
-
-    useEffect(() => {
-        const proto = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
-        const ws = new WebSocket(`${proto}//${window.location.host}/ws/logs`);
-        wsRef.current = ws;
-
-        ws.onopen = () => setConnected(true);
-        ws.onclose = () => setConnected(false);
-        ws.onmessage = (e) => {
-            try {
-                const data = JSON.parse(e.data);
-                if (data.type === 'log') {
-                    setLogs(prev => {
-                        const newLogs = [...prev, data];
-                        return newLogs.length > 1000 ? newLogs.slice(-500) : newLogs;
-                    });
-                }
-            } catch {}
-        };
-
-        return () => ws.close();
-    }, []);
 
     useEffect(() => {
         logEndRef.current?.scrollIntoView({ behavior: 'smooth' });
@@ -879,13 +849,54 @@ function LogsPage() {
 }
 
 // ═══════════════════════════════════════════
-// 主应用
+// 主应用（修复 1+4+5：WebSocket 在 App 层、preflight、WS 状态指示灯）
 // ═══════════════════════════════════════════
 
 function App() {
     const [tab, setTab] = useState('jobs');
     const [credits, setCredits] = useState(null);
+    const [preflightLoading, setPreflightLoading] = useState(false);
 
+    // ── WebSocket 日志（App 层持有，切换 tab 不断开） ──
+    const [logs, setLogs] = useState([]);
+    const [wsConnected, setWsConnected] = useState(false);
+    const wsRef = useRef(null);
+    const reconnectTimerRef = useRef(null);
+
+    const connectWs = useCallback(() => {
+        if (wsRef.current && wsRef.current.readyState === WebSocket.OPEN) return;
+        const proto = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
+        const ws = new WebSocket(`${proto}//${window.location.host}/ws/logs`);
+        wsRef.current = ws;
+
+        ws.onopen = () => setWsConnected(true);
+        ws.onclose = () => {
+            setWsConnected(false);
+            reconnectTimerRef.current = setTimeout(connectWs, 3000);
+        };
+        ws.onerror = () => {};
+        ws.onmessage = (e) => {
+            try {
+                const data = JSON.parse(e.data);
+                if (data.type === 'log') {
+                    setLogs(prev => {
+                        const n = [...prev, data];
+                        return n.length > 2000 ? n.slice(-1000) : n;
+                    });
+                }
+            } catch {}
+        };
+    }, []);
+
+    useEffect(() => {
+        connectWs();
+        return () => {
+            clearTimeout(reconnectTimerRef.current);
+            wsRef.current?.close();
+        };
+    }, [connectWs]);
+
+    // ── 积分轮询 ──
     useEffect(() => {
         const fetchCredits = async () => {
             try {
@@ -898,13 +909,38 @@ function App() {
         return () => clearInterval(t);
     }, []);
 
+    // ── 预检 ──
+    const handlePreflight = async () => {
+        setPreflightLoading(true);
+        try {
+            const fd = new FormData();
+            fd.append('pool_id', '0');
+            const result = await API.post('/api/preflight', fd);
+            if (result.status === 'ok') {
+                setCredits(result.credits);
+            } else {
+                alert('初始化失败: ' + (result.error || '未知错误'));
+            }
+        } catch (e) {
+            alert('初始化失败: ' + e.message);
+        }
+        setPreflightLoading(false);
+    };
+
     return (
         <div className="min-h-screen">
             {/* 顶栏 */}
             <div className="bg-white shadow-sm border-b">
                 <div className="max-w-7xl mx-auto px-4 py-3 flex justify-between items-center">
-                    <h1 className="text-lg font-bold text-gray-800">Aizex 批量任务面板</h1>
-                    <CreditBar credits={credits} />
+                    <div className="flex items-center gap-2">
+                        <h1 className="text-lg font-bold text-gray-800">Aizex 批量任务面板</h1>
+                        <span className={`w-2 h-2 rounded-full ${wsConnected ? 'bg-green-400' : 'bg-gray-300'}`}
+                              title={wsConnected ? '日志连接正常' : '日志未连接'} />
+                    </div>
+                    <div className="flex items-center gap-2">
+                        <CreditBar credits={credits} onPreflight={preflightLoading ? null : handlePreflight} />
+                        {preflightLoading && <span className="text-xs text-blue-500 animate-pulse">初始化中...</span>}
+                    </div>
                 </div>
             </div>
 
@@ -916,7 +952,7 @@ function App() {
                 {tab === 'jobs' && <JobsPage />}
                 {tab === 'create' && <CreatePage />}
                 {tab === 'templates' && <TemplatesPage />}
-                {tab === 'logs' && <LogsPage />}
+                {tab === 'logs' && <LogsPage logs={logs} setLogs={setLogs} connected={wsConnected} />}
             </div>
         </div>
     );
