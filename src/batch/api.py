@@ -343,7 +343,16 @@ async def create_job(
                 task["model"] = m["model"]
             if m.get("output_name"):
                 task["output_name"] = m["output_name"]
-            if not task.get("file") and not task.get("prompt"):
+            # 任务块
+            if m.get("sub_prompts") and len(m["sub_prompts"]) > 0:
+                task["prompts"] = [
+                    {k: v for k, v in sp.items() if v} for sp in m["sub_prompts"]
+                ]
+            if (
+                not task.get("file")
+                and not task.get("prompt")
+                and not task.get("prompts")
+            ):
                 task["prompt"] = prompt or "(待填写)"
             config["tasks"].append(task)
     elif saved_files:

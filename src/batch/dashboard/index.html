@@ -375,11 +375,50 @@ function CreatePage() {
             prompt: '',
             model: '',
             output_name: '',
+            sub_prompts: [],
         }]);
     };
 
     const removeTask = (id) => {
         setTasks(prev => prev.filter(t => t.id !== id));
+    };
+
+    const moveTask = (id, direction) => {
+        setTasks(prev => {
+            const idx = prev.findIndex(t => t.id === id);
+            const newIdx = idx + direction;
+            if (newIdx < 0 || newIdx >= prev.length) return prev;
+            const copy = [...prev];
+            [copy[idx], copy[newIdx]] = [copy[newIdx], copy[idx]];
+            return copy;
+        });
+    };
+
+    const addSubPrompt = (taskId) => {
+        setTasks(prev => prev.map(t => {
+            if (t.id !== taskId) return t;
+            return {...t, sub_prompts: [...t.sub_prompts, {
+                id: Date.now() + Math.random(),
+                prompt: '',
+                output_name: '',
+            }]};
+        }));
+    };
+
+    const removeSubPrompt = (taskId, subId) => {
+        setTasks(prev => prev.map(t => {
+            if (t.id !== taskId) return t;
+            return {...t, sub_prompts: t.sub_prompts.filter(s => s.id !== subId)};
+        }));
+    };
+
+    const updateSubPrompt = (taskId, subId, key, val) => {
+        setTasks(prev => prev.map(t => {
+            if (t.id !== taskId) return t;
+            return {...t, sub_prompts: t.sub_prompts.map(s =>
+                s.id === subId ? {...s, [key]: val} : s
+            )};
+        }));
     };
 
     const updateTask = (id, key, val) => {
@@ -395,6 +434,7 @@ function CreatePage() {
                 prompt: '',
                 model: '',
                 output_name: '',
+                sub_prompts: [],
             }]);
         });
         // 清空 file input 以便重复选择同一文件
@@ -435,9 +475,26 @@ function CreatePage() {
                 if (t.prompt) parts.push(`prompt: "${t.prompt.replace(/"/g, '\\"').split('\n')[0]}"`);
                 if (t.model) parts.push(`model: "${t.model}"`);
                 if (t.output_name) parts.push(`output_name: "${t.output_name}"`);
-                if (parts.length === 0) parts.push(`prompt: "${cfg.defaults.prompt?.split('\n')[0] || '(待填写)'}"`);
-                yaml += `  - ${parts[0]}\n`;
-                parts.slice(1).forEach(p => { yaml += `    ${p}\n`; });
+                if (parts.length === 0 && t.sub_prompts.length === 0) {
+                    parts.push(`prompt: "${cfg.defaults.prompt?.split('\n')[0] || '(待填写)'}"`);
+                }
+
+                if (t.sub_prompts.length > 0) {
+                    // 任务块格式
+                    yaml += `  - ${parts[0] || 'prompt: "(任务块)"'}\n`;
+                    parts.slice(1).forEach(p => { yaml += `    ${p}\n`; });
+                    yaml += `    prompts:\n`;
+                    t.sub_prompts.forEach(sp => {
+                        yaml += `      - prompt: "${(sp.prompt || '(待填写)').replace(/"/g, '\\"').split('\n')[0]}"\n`;
+                        if (sp.output_name) {
+                            yaml += `        output_name: "${sp.output_name}"\n`;
+                        }
+                    });
+                } else {
+                    // 普通任务
+                    yaml += `  - ${parts[0] || 'prompt: "(待填写)"'}\n`;
+                    parts.slice(1).forEach(p => { yaml += `    ${p}\n`; });
+                }
             });
         } else {
             yaml += `  - prompt: "${cfg.defaults.prompt?.split('\n')[0] || '(待填写)'}"\n`;
@@ -474,6 +531,10 @@ function CreatePage() {
                     prompt: t.prompt || '',
                     model: t.model || '',
                     output_name: t.output_name || '',
+                    sub_prompts: t.sub_prompts.map(sp => ({
+                        prompt: sp.prompt || '',
+                        output_name: sp.output_name || '',
+                    })),
                 }))));
             }
 
@@ -561,11 +622,11 @@ function CreatePage() {
                     {/* Prompt */}
                     <div>
                         <label className="block text-sm font-medium text-gray-700 mb-1">
-                            Prompt {form.prompt_template && `(来自模板: ${form.prompt_template})`}
+                            全局 Prompt（所有任务共用的基础指令） {form.prompt_template && `— 模板: ${form.prompt_template}`}
                         </label>
                         <textarea value={form.prompt} onChange={e => updateForm('prompt', e.target.value)}
                             className="w-full border rounded px-3 py-2 text-sm font-mono" rows="8"
-                            placeholder="输入提示词..." />
+                            placeholder="所有任务共用的基础指令。每个任务可在下方追加针对性补充。" />
                     </div>
 
                     {/* 会话控制 */}
@@ -619,8 +680,16 @@ function CreatePage() {
                                             <span className="text-xs font-medium text-gray-500">
                                                 任务 {idx + 1} {t.file ? `— ${t.file.name}` : '— 纯文本'}
                                             </span>
-                                            <button onClick={() => removeTask(t.id)}
-                                                className="text-xs text-red-400 hover:text-red-600">删除</button>
+                                            <div className="flex gap-1">
+                                                <button onClick={() => moveTask(t.id, -1)}
+                                                    className={`text-xs px-1 ${idx === 0 ? 'text-gray-300 cursor-not-allowed' : 'text-gray-500 hover:text-gray-700'}`}
+                                                    disabled={idx === 0}>↑</button>
+                                                <button onClick={() => moveTask(t.id, 1)}
+                                                    className={`text-xs px-1 ${idx === tasks.length - 1 ? 'text-gray-300 cursor-not-allowed' : 'text-gray-500 hover:text-gray-700'}`}
+                                                    disabled={idx === tasks.length - 1}>↓</button>
+                                                <button onClick={() => removeTask(t.id)}
+                                                    className="text-xs text-red-400 hover:text-red-600">删除</button>
+                                            </div>
                                         </div>
                                         <div className="grid grid-cols-2 gap-2 mb-1">
                                             <input type="text" value={t.output_name}
@@ -635,13 +704,43 @@ function CreatePage() {
                                         <textarea value={t.prompt}
                                             onChange={e => updateTask(t.id, 'prompt', e.target.value)}
                                             className="w-full border rounded px-2 py-1 text-xs font-mono"
-                                            rows="2" placeholder="自定义 Prompt（留空用默认 Prompt）" />
+                                            rows="2" placeholder="针对性补充（可选）。会拼接在全局 Prompt 后面发送。" />
+                                        {/* 子提问（任务块） */}
+                                        {t.sub_prompts.length > 0 && (
+                                            <div className="ml-4 mt-2 space-y-1.5 border-l-2 border-blue-200 pl-3">
+                                                {t.sub_prompts.map((sp, spIdx) => (
+                                                    <div key={sp.id} className="flex gap-2 items-start">
+                                                        <span className="text-xs text-blue-400 mt-1.5 flex-shrink-0">
+                                                            追问 {spIdx + 1}
+                                                        </span>
+                                                        <div className="flex-1">
+                                                            <div className="flex gap-1 mb-0.5">
+                                                                <input type="text" value={sp.output_name}
+                                                                    onChange={e => updateSubPrompt(t.id, sp.id, 'output_name', e.target.value)}
+                                                                    className="flex-1 border rounded px-2 py-0.5 text-xs"
+                                                                    placeholder="输出文件名" />
+                                                                <button onClick={() => removeSubPrompt(t.id, sp.id)}
+                                                                    className="text-xs text-red-400 hover:text-red-600 px-1">x</button>
+                                                            </div>
+                                                            <textarea value={sp.prompt}
+                                                                onChange={e => updateSubPrompt(t.id, sp.id, 'prompt', e.target.value)}
+                                                                className="w-full border rounded px-2 py-1 text-xs font-mono"
+                                                                rows="1" placeholder="追加提问（在同一会话中连续发送）" />
+                                                        </div>
+                                                    </div>
+                                                ))}
+                                            </div>
+                                        )}
+                                        <button onClick={() => addSubPrompt(t.id)}
+                                            className="text-xs text-blue-400 hover:text-blue-600 mt-1">
+                                            + 追加提问（同会话多轮）
+                                        </button>
                                     </div>
                                 ))}
                             </div>
                         )}
                         <div className="mt-1 text-xs text-gray-400">
-                            共 {tasks.length} 个任务，{tasks.filter(t => t.file).length} 个有文件，{tasks.filter(t => !t.file).length} 个纯文本
+                            共 {tasks.length} 个任务（{tasks.reduce((s, t) => s + (t.sub_prompts?.length || 0), 0)} 个追加提问），{tasks.filter(t => t.file).length} 个有文件
                         </div>
                     </div>
 

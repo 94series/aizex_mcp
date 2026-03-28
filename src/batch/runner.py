@@ -37,6 +37,10 @@ class TaskItem:
     model: str = ""
     output_dir: str = ""
     output_name: str = ""
+    # ── 任务块：同文件多轮提问 ──
+    sub_prompts: List[dict] = field(default_factory=list)
+    # 每个 dict: {"prompt": str, "output_name": str}
+    # 为空时表示普通单任务，非空时表示任务块
 
     @property
     def display_name(self) -> str:
@@ -56,6 +60,16 @@ class TaskItem:
     def file_count(self) -> int:
         """文件数量。"""
         return len(self.files)
+
+    @property
+    def is_block(self) -> bool:
+        """是否是任务块（同文件多轮提问）。"""
+        return len(self.sub_prompts) > 0
+
+    @property
+    def block_size(self) -> int:
+        """任务块的子任务数。普通任务返回 1。"""
+        return len(self.sub_prompts) if self.sub_prompts else 1
 
 
 @dataclass
@@ -190,18 +204,82 @@ class JobConfig:
                         files = list(t["files"])
                     files = [os.path.expanduser(f) for f in files if f]
 
+                    # prompt 拼接逻辑：
+                    # 1. task 有自定义 prompt → 全局 + \n\n + 自定义
+                    # 2. task 没有自定义 prompt → 只用全局
+                    task_custom_prompt = t.get("prompt", "")
+                    if (
+                        task_custom_prompt
+                        and default_prompt
+                        and task_custom_prompt != default_prompt
+                    ):
+                        effective_prompt = f"{default_prompt}\n\n{task_custom_prompt}"
+                    elif task_custom_prompt:
+                        effective_prompt = task_custom_prompt
+                    else:
+                        effective_prompt = default_prompt
+
+                    # ── 解析任务块（prompts 列表） ──
+                    sub_prompts = []
+                    if "prompts" in t:
+                        for sp in t["prompts"]:
+                            if isinstance(sp, str):
+                                sp_prompt = sp
+                                if (
+                                    sp_prompt
+                                    and default_prompt
+                                    and sp_prompt != default_prompt
+                                ):
+                                    sp_prompt = f"{default_prompt}\n\n{sp_prompt}"
+                                elif not sp_prompt:
+                                    sp_prompt = default_prompt
+                                sub_prompts.append(
+                                    {"prompt": sp_prompt, "output_name": ""}
+                                )
+                            elif isinstance(sp, dict):
+                                sp_prompt = sp.get("prompt", "")
+                                # 任务块的 sub_prompt 也和全局 prompt 拼接
+                                if (
+                                    sp_prompt
+                                    and default_prompt
+                                    and sp_prompt != default_prompt
+                                ):
+                                    sp_prompt = f"{default_prompt}\n\n{sp_prompt}"
+                                elif not sp_prompt:
+                                    sp_prompt = default_prompt
+                                sub_prompts.append(
+                                    {
+                                        "prompt": sp_prompt,
+                                        "output_name": sp.get("output_name", ""),
+                                    }
+                                )
+
+                    # 任务块的主 prompt 取自第一个 sub_prompt
+                    if sub_prompts and not t.get("prompt", ""):
+                        effective_prompt = sub_prompts[0]["prompt"]
+
                     tasks.append(
                         TaskItem(
                             files=files,
-                            prompt=t.get("prompt", default_prompt),
+                            prompt=effective_prompt,
                             model=t.get("model", default_model),
                             output_dir=os.path.expanduser(
                                 t.get("output_dir", default_output_dir)
                             ),
                             output_name=t.get("output_name", ""),
+                            sub_prompts=sub_prompts,
                         )
                     )
             config.tasks = tasks
+
+            # ── 校验：turns_per_session 必须 >= 最大任务块大小 ──
+            max_block = max((t.block_size for t in config.tasks), default=1)
+            if max_block > config.turns_per_session:
+                logger.warning(
+                    f"任务块最大 {max_block} 轮，但 turns_per_session={config.turns_per_session}。"
+                    f"自动调整为 {max_block}。"
+                )
+                config.turns_per_session = max_block
 
         else:
             # 旧格式：全局 files + prompt → 统一转换为 tasks
@@ -339,34 +417,95 @@ async def recipe_upload_and_process(
             logger.info(f"[Slot {slot_id}] File upload successful")
             await asyncio.sleep(2)
 
-        # 3. 发送提示词（带限流重试）
-        result = await resilient_send(service, prompt, slot_id=slot_id)
-        if not result.success:
-            record.status = "failed"
-            record.error = f"send_message failed: {result.message}"
-            return record
+        # 3-5. 发送提示词 + 等回复 + 保存（支持任务块多轮）
+        if task.is_block:
+            # ── 任务块模式：多轮提问 ──
+            all_responses = []
+            for turn_idx, sp in enumerate(task.sub_prompts):
+                sp_prompt = sp["prompt"]
+                sp_output_name = sp.get(
+                    "output_name", f"{save_name}_turn{turn_idx + 1}"
+                )
 
-        # 4. 等待回复
-        conversation_id = await get_current_conversation_id(service)
-        pre_send_snapshot = await snapshot_last_response(service)
-        response = await resilient_wait_and_get(
-            service,
-            config.timeout_sec,
-            slot_id=slot_id,
-            conversation_id=conversation_id,
-            pre_send_snapshot=pre_send_snapshot,
-        )
-        if not response.success:
-            record.status = "failed"
-            record.error = f"wait_and_get failed: {response.message}"
-            return record
+                # 第一轮的 prompt 已经传入（包含全局拼接），后续轮用 sub_prompt
+                if turn_idx == 0:
+                    send_prompt = prompt  # 已经是拼接好的 effective_prompt
+                else:
+                    send_prompt = sp_prompt
 
-        response_text = response.text or ""
-        record.response_length = len(response_text)
-        record.response_preview = response_text[:300]
+                logger.info(
+                    f"[Slot {slot_id}] 任务块 turn {turn_idx + 1}/{len(task.sub_prompts)}: "
+                    f"{sp_output_name}"
+                )
 
-        # 5. 保存回复文本到 task 级别的 output_dir
-        history.save_response_to(task_output_dir, save_name, response_text)
+                # 发送
+                result = await resilient_send(service, send_prompt, slot_id=slot_id)
+                if not result.success:
+                    record.status = "failed"
+                    record.error = (
+                        f"send_message failed at turn {turn_idx + 1}: {result.message}"
+                    )
+                    return record
+
+                # 等回复
+                conversation_id = await get_current_conversation_id(service)
+                pre_send_snapshot = await snapshot_last_response(service)
+                response = await resilient_wait_and_get(
+                    service,
+                    config.timeout_sec,
+                    slot_id=slot_id,
+                    conversation_id=conversation_id,
+                    pre_send_snapshot=pre_send_snapshot,
+                )
+                if not response.success:
+                    record.status = "failed"
+                    record.error = f"wait_and_get failed at turn {turn_idx + 1}: {response.message}"
+                    return record
+
+                response_text = response.text or ""
+                all_responses.append(response_text)
+
+                # 保存本轮回复
+                history.save_response_to(task_output_dir, sp_output_name, response_text)
+                logger.info(
+                    f"[Slot {slot_id}] 任务块 turn {turn_idx + 1} 完成, "
+                    f"回复长度={len(response_text)}"
+                )
+
+            # 汇总
+            record.response_length = sum(len(r) for r in all_responses)
+            record.response_preview = all_responses[0][:300] if all_responses else ""
+
+        else:
+            # ── 普通单任务模式（原逻辑） ──
+            # 3. 发送提示词（带限流重试）
+            result = await resilient_send(service, prompt, slot_id=slot_id)
+            if not result.success:
+                record.status = "failed"
+                record.error = f"send_message failed: {result.message}"
+                return record
+
+            # 4. 等待回复
+            conversation_id = await get_current_conversation_id(service)
+            pre_send_snapshot = await snapshot_last_response(service)
+            response = await resilient_wait_and_get(
+                service,
+                config.timeout_sec,
+                slot_id=slot_id,
+                conversation_id=conversation_id,
+                pre_send_snapshot=pre_send_snapshot,
+            )
+            if not response.success:
+                record.status = "failed"
+                record.error = f"wait_and_get failed: {response.message}"
+                return record
+
+            response_text = response.text or ""
+            record.response_length = len(response_text)
+            record.response_preview = response_text[:300]
+
+            # 5. 保存回复文本到 task 级别的 output_dir
+            history.save_response_to(task_output_dir, save_name, response_text)
 
         # 6. 检查并下载本轮生成的文件
         #    关键：用 message_index 过滤，只下载最后一条消息的文件，
@@ -870,7 +1009,7 @@ class JobRunner:
 
             need_new_session = (
                 not session_active
-                or session_turns >= self.config.turns_per_session
+                or session_turns + task.block_size > self.config.turns_per_session
                 or (
                     turn_file_count > 0
                     and session_uploads + turn_file_count
@@ -965,7 +1104,7 @@ class JobRunner:
                 # ── 更新会话计数器 ──
                 if record.status == "success":
                     session_uploads += task.file_count
-                    session_turns += 1
+                    session_turns += task.block_size  # 任务块占多轮
                     # 更新积分缓存
                     self.credit_monitor.update_after_task(
                         task.model or self.config.model
