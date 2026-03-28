@@ -536,6 +536,7 @@ async def recipe_upload_and_process(
                                 or (dl_result.details or {}).get("filename", "")
                                 or "unknown"
                             )
+                            fname = fname.split("&")[0].split("?")[0]
                             record.downloaded_files.append(fname)
 
                             # 复制到 task 输出目录
@@ -543,13 +544,15 @@ async def recipe_upload_and_process(
                             if src_path and os.path.exists(src_path):
                                 dst_dir = os.path.join(task_output_dir, "downloads")
                                 os.makedirs(dst_dir, exist_ok=True)
-                                dst_path = os.path.join(
-                                    dst_dir, os.path.basename(src_path)
+                                clean_name = (
+                                    os.path.basename(src_path)
+                                    .split("&")[0]
+                                    .split("?")[0]
                                 )
+                                dst_path = os.path.join(dst_dir, clean_name)
                                 shutil.copy2(src_path, dst_path)
                                 logger.info(
-                                    f"[Slot {slot_id}] Copied "
-                                    f"{os.path.basename(src_path)} → {dst_dir}"
+                                    f"[Slot {slot_id}] Copied {clean_name} → {dst_dir}"
                                 )
                         else:
                             logger.warning(
@@ -595,6 +598,7 @@ async def recipe_prompt_only(
         started_at=datetime.now().isoformat(),
     )
     task_start = time.time()
+    slot_id = getattr(service, "slot_id", -1)
 
     try:
         # 1. 建立会话 — skip_setup=True 时由 _worker 已建好
@@ -631,6 +635,61 @@ async def recipe_prompt_only(
         record.response_length = len(response_text)
         record.response_preview = response_text[:300]
         history.save_response_to(task_output_dir, save_name, response_text)
+
+        # 检查并下载本轮生成的文件
+        try:
+            downloads = await service.check_downloads()
+            if downloads.success and downloads.downloads:
+                last_msg_idx = max(dl.message_index for dl in downloads.downloads)
+                new_downloads = [
+                    dl for dl in downloads.downloads if dl.message_index == last_msg_idx
+                ]
+
+                if new_downloads:
+                    logger.info(
+                        f"[Slot {slot_id}] Found {len(new_downloads)} downloadable "
+                        f"files in last message"
+                    )
+                    import shutil
+
+                    for dl in new_downloads:
+                        dl_result = await service.download_file(dl.index)
+
+                        if dl_result.success:
+                            fname = (
+                                dl.file_name
+                                or (dl_result.details or {}).get("filename", "")
+                                or "unknown"
+                            )
+                            fname = fname.split("&")[0].split("?")[0]
+                            record.downloaded_files.append(fname)
+
+                            src_path = (dl_result.details or {}).get("save_path", "")
+                            if src_path and os.path.exists(src_path):
+                                dst_dir = os.path.join(task_output_dir, "downloads")
+                                os.makedirs(dst_dir, exist_ok=True)
+                                clean_name = (
+                                    os.path.basename(src_path)
+                                    .split("&")[0]
+                                    .split("?")[0]
+                                )
+                                dst_path = os.path.join(dst_dir, clean_name)
+                                shutil.copy2(src_path, dst_path)
+                                logger.info(
+                                    f"[Slot {slot_id}] Copied {clean_name} → {dst_dir}"
+                                )
+                        else:
+                            logger.warning(
+                                f"[Slot {slot_id}] Download #{dl.index} failed: "
+                                f"{dl_result.message}"
+                            )
+                        await asyncio.sleep(1)
+                else:
+                    logger.debug(f"[Slot {slot_id}] No new downloads in last message")
+            else:
+                logger.debug(f"[Slot {slot_id}] No downloads available")
+        except Exception as e:
+            logger.warning(f"[Slot {slot_id}] Download check failed: {e}")
 
     except Exception as e:
         record.status = "failed"
