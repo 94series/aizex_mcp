@@ -469,7 +469,7 @@ async def get_job_detail(job_id: str):
     if rj:
         result = rj.to_dict()
         if rj.runner:
-            result["history"] = [
+            raw_history = [
                 {
                     "file": r.file,
                     "status": r.status,
@@ -484,6 +484,14 @@ async def get_job_detail(job_id: str):
                 }
                 for r in rj.runner.history.load()
             ]
+            # 只保留本次 job 启动后的记录
+            if rj.started_at:
+                raw_history = [
+                    h
+                    for h in raw_history
+                    if not h.get("started_at") or h["started_at"] >= rj.started_at
+                ]
+            result["history"] = raw_history
         return result
 
     # 从文件系统读取历史 job

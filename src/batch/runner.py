@@ -68,8 +68,9 @@ class TaskItem:
 
     @property
     def block_size(self) -> int:
-        """任务块的子任务数。普通任务返回 1。"""
-        return len(self.sub_prompts) if self.sub_prompts else 1
+        if self.sub_prompts:
+            return 1 + len(self.sub_prompts)  # 主任务 + 子任务
+        return 1
 
 
 @dataclass
@@ -419,27 +420,32 @@ async def recipe_upload_and_process(
 
         # 3-5. 发送提示词 + 等回复 + 保存（支持任务块多轮）
         if task.is_block:
-            # ── 任务块模式：多轮提问 ──
+            # ── 任务块模式：主任务 + 多轮追加提问 ──
             all_responses = []
-            for turn_idx, sp in enumerate(task.sub_prompts):
-                sp_prompt = sp["prompt"]
-                sp_output_name = sp.get(
-                    "output_name", f"{save_name}_turn{turn_idx + 1}"
+
+            # 构造完整的轮次列表：[主任务, sub_prompt_0, sub_prompt_1, ...]
+            turns = [{"prompt": prompt, "output_name": save_name}]  # 主任务是第一轮
+            for sp in task.sub_prompts:
+                turns.append(
+                    {
+                        "prompt": sp["prompt"],
+                        "output_name": sp.get(
+                            "output_name", f"{save_name}_turn{len(turns)}"
+                        ),
+                    }
                 )
 
-                # 第一轮的 prompt 已经传入（包含全局拼接），后续轮用 sub_prompt
-                if turn_idx == 0:
-                    send_prompt = prompt  # 已经是拼接好的 effective_prompt
-                else:
-                    send_prompt = sp_prompt
+            for turn_idx, turn in enumerate(turns):
+                turn_prompt = turn["prompt"]
+                turn_output_name = turn["output_name"]
 
                 logger.info(
-                    f"[Slot {slot_id}] 任务块 turn {turn_idx + 1}/{len(task.sub_prompts)}: "
-                    f"{sp_output_name}"
+                    f"[Slot {slot_id}] 任务块 turn {turn_idx + 1}/{len(turns)}: "
+                    f"{turn_output_name}"
                 )
 
                 # 发送
-                result = await resilient_send(service, send_prompt, slot_id=slot_id)
+                result = await resilient_send(service, turn_prompt, slot_id=slot_id)
                 if not result.success:
                     record.status = "failed"
                     record.error = (
@@ -466,7 +472,9 @@ async def recipe_upload_and_process(
                 all_responses.append(response_text)
 
                 # 保存本轮回复
-                history.save_response_to(task_output_dir, sp_output_name, response_text)
+                history.save_response_to(
+                    task_output_dir, turn_output_name, response_text
+                )
                 logger.info(
                     f"[Slot {slot_id}] 任务块 turn {turn_idx + 1} 完成, "
                     f"回复长度={len(response_text)}"
