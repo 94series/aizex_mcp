@@ -656,6 +656,10 @@ class AizexService:
                 continue
 
             # Step E: Compare text snapshots
+            # 两次都是 None 说明页面还没准备好，不算稳定
+            if snapshot_text_1 is None and snapshot_text_2 is None:
+                await asyncio.sleep(poll_interval)
+                continue
             if snapshot_text_1 == snapshot_text_2:
                 # Text is stable, get the final response
                 async with self._lock:

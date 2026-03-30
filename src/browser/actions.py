@@ -27,6 +27,7 @@ from src.browser.engine import BrowserEngine
 @dataclass
 class ActionResult:
     """Result of an action that doesn't return specific data."""
+
     success: bool
     message: str
     details: Optional[Dict[str, Any]] = None
@@ -35,16 +36,18 @@ class ActionResult:
 @dataclass
 class ModelInfo:
     """Information about a model."""
+
     name: str
     display_name: str
     is_current: bool = False
-    cost_multiplier: float = 1.0    # 从菜单文本 [4.0x] 提取，默认 1.0
-    credit_type: str = "standard"   # "standard" | "premium"，从 [高级积分] 提取
+    cost_multiplier: float = 1.0  # 从菜单文本 [4.0x] 提取，默认 1.0
+    credit_type: str = "standard"  # "standard" | "premium"，从 [高级积分] 提取
 
 
 @dataclass
 class ModelListResult:
     """Result of list_models action."""
+
     success: bool
     models: List[ModelInfo]
     current_model: Optional[str] = None
@@ -54,6 +57,7 @@ class ModelListResult:
 @dataclass
 class GeneratingResult:
     """Result of is_generating action."""
+
     is_generating: bool
     signal_type: str  # "stop_button", "streaming_indicator", "text_fallback", "none"
     partial_text: Optional[str] = None
@@ -63,6 +67,7 @@ class GeneratingResult:
 @dataclass
 class ResponseResult:
     """Result of get_last_response action."""
+
     success: bool
     text: str
     is_partial: bool = False
@@ -72,6 +77,7 @@ class ResponseResult:
 @dataclass
 class ConversationInfo:
     """Information about a conversation."""
+
     title: str
     conversation_id: str
     href: str
@@ -81,6 +87,7 @@ class ConversationInfo:
 @dataclass
 class ConversationListResult:
     """Result of list_conversations action."""
+
     success: bool
     conversations: List[ConversationInfo]
     current_conversation_id: Optional[str] = None
@@ -90,6 +97,7 @@ class ConversationListResult:
 @dataclass
 class UploadResult:
     """Result of file upload action."""
+
     success: bool
     message: str
     file_name: str = ""
@@ -99,13 +107,16 @@ class UploadResult:
 @dataclass
 class DownloadLinkInfo:
     """一个可下载文件的信息。"""
+
     index: int
     text: str
     href: str
     file_path: str
-    file_name: str         # 从 file_path 或 href 中提取的文件名，如 "hello.py"
-    source: str            # "reply" | "sniff_panel"
-    message_index: int = -1  # 该下载链接所在的 assistant 消息序号（0=第一条，-1=嗅探面板）
+    file_name: str  # 从 file_path 或 href 中提取的文件名，如 "hello.py"
+    source: str  # "reply" | "sniff_panel"
+    message_index: int = (
+        -1
+    )  # 该下载链接所在的 assistant 消息序号（0=第一条，-1=嗅探面板）
 
 
 @dataclass
@@ -125,15 +136,15 @@ class DownloadActionResult:
 
 class BrowserActions:
     """Implements the 6 atomic actions for interacting with Aizex.
-    
+
     This class provides the low-level operations that directly interact with
     the browser page using CSS selectors. It does not handle locking, retries,
     or state management beyond what's needed for the immediate action.
     """
-    
+
     # 分组入口关键词 — 文本包含这些关键词的 menuitem 是分组入口，不是真正的模型
     GROUP_ENTRY_KEYWORDS = ["系列", "更多模型", "香蕉模型", "ChatGPT API"]
-    
+
     def __init__(
         self,
         engine: BrowserEngine,
@@ -141,7 +152,7 @@ class BrowserActions:
         state: StateMachine,
     ) -> None:
         """Initialize the browser actions.
-        
+
         Args:
             engine: Browser engine for page access
             selectors: Selector manager for CSS selectors
@@ -150,20 +161,20 @@ class BrowserActions:
         self.engine = engine
         self.selectors = selectors
         self.state = state
-        
+
     async def _get_page(self) -> Page:
         """Get the current page from the engine.
-        
+
         Returns:
             The current Playwright page.
-            
+
         Raises:
             AizexError: If the browser is not started.
         """
         if not self.engine.is_started():
             raise AizexError("Browser engine not started")
         return await self.engine.get_page()
-    
+
     def _is_group_entry(self, text: str) -> bool:
         """判断一个 menuitem 文本是否是分组入口。"""
         for keyword in self.GROUP_ENTRY_KEYWORDS:
@@ -184,8 +195,9 @@ class BrowserActions:
             (cost_multiplier, credit_type) 元组
         """
         import re
+
         # 提取倍率：匹配 [4.0x] 或 ［4.5x 等格式
-        m = re.search(r'(\d+\.?\d*)\s*x', raw, re.IGNORECASE)
+        m = re.search(r"(\d+\.?\d*)\s*x", raw, re.IGNORECASE)
         cost_multiplier = float(m.group(1)) if m else 1.0
 
         # 提取积分类型：包含"高级积分"则为 premium
@@ -223,21 +235,21 @@ class BrowserActions:
                     await asyncio.sleep(0.5)
         except Exception:
             pass
-    
+
     async def new_chat(self) -> ActionResult:
         """Create a new chat session.
-        
+
         Clicks the new chat button to start a fresh conversation.
-        
+
         Returns:
             ActionResult indicating success or failure.
         """
         try:
             page = await self._get_page()
-            
+
             # Click the new chat button
             await self.selectors.click(page, "new_chat_button")
-            
+
             # Update state to reflect new chat
             self.state.update_last_response("")
             self.state.set_current_model(None)
@@ -245,7 +257,7 @@ class BrowserActions:
                 success=True,
                 message="New chat created successfully",
             )
-                
+
         except SelectorNotFoundError as e:
             return ActionResult(
                 success=False,
@@ -258,7 +270,7 @@ class BrowserActions:
                 message=f"Failed to create new chat: {str(e)}",
                 details={"error": str(e)},
             )
-    
+
     async def list_models(self) -> ModelListResult:
         """List all available models, including those inside accordion submenus.
 
@@ -274,7 +286,9 @@ class BrowserActions:
             base_count = await self._open_model_menu(page)
             if base_count == 0:
                 return ModelListResult(
-                    success=False, models=[], message="Model selector not found",
+                    success=False,
+                    models=[],
+                    message="Model selector not found",
                 )
 
             items_loc = self.selectors.locator(page, "model_option_items")
@@ -289,17 +303,22 @@ class BrowserActions:
                     group_texts.append(raw)
                 else:
                     # 检测是否有SVG子元素（checkmark图标）
-                    has_svg = await item.locator('svg').count() > 0
+                    has_svg = await item.locator("svg").count() > 0
                     cost_multiplier, credit_type = self._parse_model_meta(raw)
-                    all_models.append(ModelInfo(
-                        name=raw, display_name=raw,
-                        is_current=has_svg,
-                        cost_multiplier=cost_multiplier,
-                        credit_type=credit_type,
-                    ))
+                    all_models.append(
+                        ModelInfo(
+                            name=raw,
+                            display_name=raw,
+                            is_current=has_svg,
+                            cost_multiplier=cost_multiplier,
+                            credit_type=credit_type,
+                        )
+                    )
 
             await self._close_model_menu(page)
-            logger.info(f"一级扫描完成: {len(all_models)} 个顶级模型, {len(group_texts)} 个分组入口")
+            logger.info(
+                f"一级扫描完成: {len(all_models)} 个顶级模型, {len(group_texts)} 个分组入口"
+            )
 
             # ========== 阶段 2：逐个分组独立扫描 ==========
             for g_text in group_texts:
@@ -324,7 +343,9 @@ class BrowserActions:
                         break
 
                 if not clicked:
-                    logger.warning(f"分组 '{g_text[:20]}' 在重新打开的菜单中未找到，跳过")
+                    logger.warning(
+                        f"分组 '{g_text[:20]}' 在重新打开的菜单中未找到，跳过"
+                    )
                     await self._close_model_menu(page)
                     continue
 
@@ -341,17 +362,22 @@ class BrowserActions:
                         sub = (await item.text_content() or "").strip()
                         if sub:
                             # 检测是否有SVG子元素（checkmark图标）
-                            has_svg = await item.locator('svg').count() > 0
+                            has_svg = await item.locator("svg").count() > 0
                             cost_multiplier, credit_type = self._parse_model_meta(sub)
-                            all_models.append(ModelInfo(
-                                name=sub, display_name=sub[:80],
-                                is_current=has_svg,
-                                cost_multiplier=cost_multiplier,
-                                credit_type=credit_type,
-                            ))
+                            all_models.append(
+                                ModelInfo(
+                                    name=sub,
+                                    display_name=sub[:80],
+                                    is_current=has_svg,
+                                    cost_multiplier=cost_multiplier,
+                                    credit_type=credit_type,
+                                )
+                            )
                     logger.info(f"分组 '{g_text[:20]}': 新增 {new_count} 个子模型")
                 else:
-                    logger.warning(f"分组 '{g_text[:20]}': 点击后无新增项 (before={count_before}, after={count_after})")
+                    logger.warning(
+                        f"分组 '{g_text[:20]}': 点击后无新增项 (before={count_before}, after={count_after})"
+                    )
 
                 await self._close_model_menu(page)
 
@@ -364,7 +390,9 @@ class BrowserActions:
             if matched:
                 self.state.set_current_model(matched[0])
 
-            top_n = len([m for m in all_models if not any(kw in m.name for kw in ["系列"])])
+            top_n = len(
+                [m for m in all_models if not any(kw in m.name for kw in ["系列"])]
+            )
             return ModelListResult(
                 success=True,
                 models=all_models,
@@ -375,14 +403,16 @@ class BrowserActions:
         except Exception as e:
             logger.error(f"list_models failed: {e}")
             return ModelListResult(
-                success=False, models=[], message=f"Failed to list models: {e}",
+                success=False,
+                models=[],
+                message=f"Failed to list models: {e}",
             )
         finally:
             try:
                 await self._close_model_menu(page)
             except Exception:
                 pass
-    
+
     async def select_model(self, model_name: str) -> ActionResult:
         """Select a specific model, searching both top-level items and submenus.
 
@@ -487,12 +517,12 @@ class BrowserActions:
                 await self._close_model_menu(page)
             except Exception:
                 pass
-    
+
     async def _clear_editor(self, page: Page) -> None:
         """Clear the ProseMirror editor content.
-        
+
         Uses Control+A and Backspace to clear the editor.
-        
+
         Args:
             page: Playwright page.
         """
@@ -506,56 +536,52 @@ class BrowserActions:
         except SelectorNotFoundError:
             # If input box not found, just log and continue
             logger.debug("Input box not found, skipping clear")
-    
+
     async def _type_into_editor(self, page: Page, text: str) -> None:
         """Type text into the ProseMirror editor.
-        
-        Splits text by newlines and types each segment with Shift+Enter
-        between segments for line breaks.
-        
+
+        Uses insert_text for fast, reliable input instead of
+        character-by-character typing which can be interrupted.
+
         Args:
             page: Playwright page.
             text: Text to type.
         """
-        # Split by newlines
-        segments = text.split('\n')
-        
-        for i, segment in enumerate(segments):
-            if segment:
-                await page.keyboard.type(segment)
-            
-            # Add Shift+Enter between segments (but not after the last one)
-            if i < len(segments) - 1:
-                await page.keyboard.press("Shift+Enter")
-    
+        await page.keyboard.insert_text(text)
+
     async def send_message(self, text: str) -> ActionResult:
         """Send a message to the chat.
-        
+
         Handles ProseMirror editor by:
         1. Checking if AI is still generating
         2. Clicking the input box
         3. Clearing with Control+A + Backspace
         4. Typing text with proper line breaks
         5. Clicking the send button
-        
+
         Args:
             text: Message text to send.
-            
+
         Returns:
             ActionResult indicating success or failure.
         """
         try:
             page = await self._get_page()
-            
+
             # 前置检查：检查是否正在生成
-            is_generating, signal_type = await self._has_immediate_generation_signal(page)
+            is_generating, signal_type = await self._has_immediate_generation_signal(
+                page
+            )
             if is_generating:
                 return ActionResult(
                     success=False,
                     message="Cannot send: AI is still generating. Wait for generation to complete or call aizex_wait_and_get first.",
-                    details={"error_type": "GENERATION_IN_PROGRESS", "signal_type": signal_type},
+                    details={
+                        "error_type": "GENERATION_IN_PROGRESS",
+                        "signal_type": signal_type,
+                    },
                 )
-            
+
             # Click input box to focus
             try:
                 await self.selectors.click(page, "input_box")
@@ -564,13 +590,16 @@ class BrowserActions:
                     success=False,
                     message="Input box not found",
                 )
-            
+
             # Clear editor
             await self._clear_editor(page)
-            
+
             # Type text
             await self._type_into_editor(page, text)
-            
+
+            # 等待浏览器渲染完输入内容
+            await asyncio.sleep(2)
+
             # Click send button
             try:
                 await self.selectors.click(page, "send_button")
@@ -586,22 +615,22 @@ class BrowserActions:
                     success=False,
                     message="Send button not found",
                 )
-                
+
         except Exception as e:
             return ActionResult(
                 success=False,
                 message=f"Failed to send message: {str(e)}",
                 details={"text": text, "error": str(e)},
             )
-    
+
     async def _has_immediate_generation_signal(self, page: Page) -> Tuple[bool, str]:
         """Check for immediate generation signals.
-        
+
         Checks for stop_button and streaming_indicator.
-        
+
         Args:
             page: Playwright page.
-            
+
         Returns:
             Tuple of (is_generating, signal_type) where signal_type is
             "stop_button", "streaming_indicator", or "none".
@@ -609,21 +638,21 @@ class BrowserActions:
         # Check for stop button (most reliable signal)
         if await self.selectors.exists(page, "stop_button"):
             return True, "stop_button"
-        
+
         # Check for streaming indicator
         if await self.selectors.exists(page, "streaming_indicator"):
             return True, "streaming_indicator"
-        
+
         return False, "none"
-    
+
     async def _peek_last_response_text(self, page: Page) -> str:
         """Peek at the last response text without updating state.
-        
+
         Reads the last assistant message and returns the text.
-        
+
         Args:
             page: Playwright page.
-            
+
         Returns:
             The text of the last assistant message, or empty string.
         """
@@ -634,27 +663,31 @@ class BrowserActions:
             return non_empty[-1] if non_empty else ""
         except Exception:
             return ""
-    
-    async def is_generating(self, *, use_text_fallback: bool = False) -> GeneratingResult:
+
+    async def is_generating(
+        self, *, use_text_fallback: bool = False
+    ) -> GeneratingResult:
         """Check if the model is currently generating a response.
-        
+
         Detection order:
         1. stop_button (most reliable)
         2. streaming_indicator
         3. Text change detection (only if use_text_fallback=True)
-        
+
         Args:
             use_text_fallback: Whether to use text change detection as fallback.
-            
+
         Returns:
             GeneratingResult with generation status and signal type.
         """
         try:
             page = await self._get_page()
-            
+
             # Check immediate signals
-            is_generating, signal_type = await self._has_immediate_generation_signal(page)
-            
+            is_generating, signal_type = await self._has_immediate_generation_signal(
+                page
+            )
+
             if is_generating:
                 # Get partial text if available
                 partial_text = await self._peek_last_response_text(page)
@@ -664,7 +697,7 @@ class BrowserActions:
                     partial_text=partial_text if partial_text else None,
                     message=f"Generation in progress (detected by {signal_type})",
                 )
-            
+
             # If no immediate signals and text fallback is requested
             if use_text_fallback:
                 # This would involve comparing text over time, but for atomic
@@ -674,58 +707,58 @@ class BrowserActions:
                     signal_type="text_fallback",
                     message="No generation detected (text fallback check)",
                 )
-            
+
             # No generation detected
             return GeneratingResult(
                 is_generating=False,
                 signal_type="none",
                 message="No generation detected",
             )
-            
+
         except Exception as e:
             return GeneratingResult(
                 is_generating=False,
                 signal_type="error",
                 message=f"Error checking generation status: {str(e)}",
             )
-    
+
     async def get_last_response(self) -> ResponseResult:
         """Get the last response from the assistant.
-        
+
         Reads only assistant messages, filters empty strings, and returns
         the last non-empty text.
-        
+
         Returns:
             ResponseResult with the response text.
         """
         try:
             page = await self._get_page()
-            
+
             # Get all assistant message texts
             texts = await self.selectors.all_texts(page, "last_response")
-            
+
             # Filter empty strings and whitespace-only texts
             non_empty = [t.strip() for t in texts if t and t.strip()]
-            
+
             if not non_empty:
                 return ResponseResult(
                     success=False,
                     text="",
                     message="No assistant messages found",
                 )
-            
+
             # Get the last non-empty text
             last_text = non_empty[-1]
-            
+
             # Update state
             self.state.update_last_response(last_text)
-            
+
             return ResponseResult(
                 success=True,
                 text=last_text,
                 message="Last response retrieved successfully",
             )
-            
+
         except Exception as e:
             return ResponseResult(
                 success=False,
@@ -780,14 +813,18 @@ class BrowserActions:
                 if "/c/" in href:
                     conv_id = href.split("/c/")[-1].split("?")[0].split("#")[0]
 
-                is_current = (conv_id == current_id) if current_id and conv_id else False
+                is_current = (
+                    (conv_id == current_id) if current_id and conv_id else False
+                )
 
-                conversations.append(ConversationInfo(
-                    title=title,
-                    conversation_id=conv_id,
-                    href=href,
-                    is_current=is_current,
-                ))
+                conversations.append(
+                    ConversationInfo(
+                        title=title,
+                        conversation_id=conv_id,
+                        href=href,
+                        is_current=is_current,
+                    )
+                )
 
             return ConversationListResult(
                 success=True,
@@ -804,7 +841,9 @@ class BrowserActions:
                 message=f"Failed to list conversations: {e}",
             )
 
-    async def select_conversation(self, conversation_id: str = "", title: str = "") -> ActionResult:
+    async def select_conversation(
+        self, conversation_id: str = "", title: str = ""
+    ) -> ActionResult:
         """Select (switch to) a conversation by ID or title substring.
 
         At least one of conversation_id or title must be provided.
@@ -851,12 +890,17 @@ class BrowserActions:
                     return ActionResult(
                         success=True,
                         message=f"Switched to conversation: {item_title[:50]}",
-                        details={"conversation_id": conversation_id, "title": item_title},
+                        details={
+                            "conversation_id": conversation_id,
+                            "title": item_title,
+                        },
                     )
 
                 # Match by title substring
                 if title and not conversation_id and title in item_title:
-                    conv_id = href.split("/c/")[-1].split("?")[0] if "/c/" in href else ""
+                    conv_id = (
+                        href.split("/c/")[-1].split("?")[0] if "/c/" in href else ""
+                    )
                     await item.scroll_into_view_if_needed()
                     await asyncio.sleep(0.3)
                     await item.click()
@@ -885,7 +929,7 @@ class BrowserActions:
     async def upload_file(self, file_path: str) -> UploadResult:
         """上传文件到当前对话的输入框。"""
         import os
-        
+
         # 1. 验证文件存在
         if not os.path.isfile(file_path):
             return UploadResult(
@@ -893,10 +937,10 @@ class BrowserActions:
                 message=f"File not found: {file_path}",
                 file_name=os.path.basename(file_path),
             )
-        
+
         page = await self._get_page()
         file_name = os.path.basename(file_path)
-        
+
         try:
             # 2. 检查是否正在生成（不要在生成中上传）
             is_gen, signal = await self._has_immediate_generation_signal(page)
@@ -907,7 +951,7 @@ class BrowserActions:
                     file_name=file_name,
                     details={"error_type": "GENERATION_IN_PROGRESS"},
                 )
-            
+
             # 3. 找 file input 元素
             file_input = page.locator('input[type="file"]').first
             if await file_input.count() == 0:
@@ -918,20 +962,20 @@ class BrowserActions:
                     file_input = page.locator('input[type="file"]').first
                 except Exception:
                     pass
-                
+
                 if await file_input.count() == 0:
                     return UploadResult(
                         success=False,
                         message="File input element not found on page",
                         file_name=file_name,
                     )
-            
+
             # 4. 上传文件
             await file_input.set_input_files(file_path)
-            
+
             # 5. 等待平台处理
             await asyncio.sleep(3)
-            
+
             # 5.5 检查重复文件弹窗
             duplicate_modal = page.locator('[data-testid="modal-duplicate-file"]')
             if await duplicate_modal.count() > 0 and await duplicate_modal.is_visible():
@@ -945,14 +989,14 @@ class BrowserActions:
                 else:
                     await page.keyboard.press("Escape")
                 await asyncio.sleep(1)
-                
+
                 return UploadResult(
                     success=False,
                     message=f"Duplicate file rejected: '{file_name}'. This file was already uploaded in this conversation.",
                     file_name=file_name,
                     details={"error_type": "DUPLICATE_FILE"},
                 )
-            
+
             # 6. 检查页面是否出现警告（附件上限等）
             warning = await self._check_page_warnings(page)
             if warning:
@@ -962,13 +1006,13 @@ class BrowserActions:
                     file_name=file_name,
                     details={"warning": warning, "needs_new_chat": True},
                 )
-            
+
             return UploadResult(
                 success=True,
                 message=f"File '{file_name}' uploaded successfully",
                 file_name=file_name,
             )
-            
+
         except Exception as e:
             logger.error(f"upload_file failed: {e}")
             return UploadResult(
@@ -994,8 +1038,16 @@ class BrowserActions:
                 text = (await el.text_content() or "").strip()
                 if not text:
                     continue
-                keywords = ["附件", "上限", "limit", "maximum", "too many",
-                            "其他地方登录", "号池重进", "登录态异常"]
+                keywords = [
+                    "附件",
+                    "上限",
+                    "limit",
+                    "maximum",
+                    "too many",
+                    "其他地方登录",
+                    "号池重进",
+                    "登录态异常",
+                ]
                 if any(kw in text.lower() for kw in [k.lower() for k in keywords]):
                     return text
             except Exception:
@@ -1006,7 +1058,7 @@ class BrowserActions:
             # 有未处理的模态框挡住页面
             modal_text = (await modal.first.text_content() or "").strip()[:200]
             return f"Modal dialog blocking page: {modal_text}"
-        
+
         return None
 
     async def check_downloads(self, scan_all: bool = True) -> CheckDownloadsResult:
@@ -1039,7 +1091,7 @@ class BrowserActions:
 
                 for msg_idx in range(start_msg, resp_count):
                     msg_el = last_responses.nth(msg_idx)
-                    candidates = msg_el.locator('a, button')
+                    candidates = msg_el.locator("a, button")
                     cand_count = await candidates.count()
 
                     for i in range(cand_count):
@@ -1061,15 +1113,25 @@ class BrowserActions:
                                 or "download" in el_class.lower()
                             )
 
-                            if is_download and (href or text) and href not in seen_hrefs:
-                                file_path, file_name = self._extract_file_info(text, href)
-                                downloads.append(DownloadLinkInfo(
-                                    index=idx, text=text, href=href,
-                                    file_path=file_path,
-                                    file_name=file_name,
-                                    source="reply",
-                                    message_index=msg_idx,
-                                ))
+                            if (
+                                is_download
+                                and (href or text)
+                                and href not in seen_hrefs
+                            ):
+                                file_path, file_name = self._extract_file_info(
+                                    text, href
+                                )
+                                downloads.append(
+                                    DownloadLinkInfo(
+                                        index=idx,
+                                        text=text,
+                                        href=href,
+                                        file_path=file_path,
+                                        file_name=file_name,
+                                        source="reply",
+                                        message_index=msg_idx,
+                                    )
+                                )
                                 if href:
                                     seen_hrefs.add(href)
                                 idx += 1
@@ -1078,8 +1140,10 @@ class BrowserActions:
 
             # === 策略 2：Aizex 嗅探面板（保持不变） ===
             sniff_selectors = [
-                '[class*="sniff"]', '[class*="download-panel"]',
-                '[class*="file-list"]', '[class*="file-download"]',
+                '[class*="sniff"]',
+                '[class*="download-panel"]',
+                '[class*="file-list"]',
+                '[class*="file-download"]',
             ]
             for sel in sniff_selectors:
                 panel = page.locator(sel)
@@ -1087,7 +1151,7 @@ class BrowserActions:
                 if panel_count == 0:
                     continue
                 for p in range(panel_count):
-                    btns = panel.nth(p).locator('a[href], button')
+                    btns = panel.nth(p).locator("a[href], button")
                     btn_count = await btns.count()
                     for i in range(btn_count):
                         el = btns.nth(i)
@@ -1097,14 +1161,20 @@ class BrowserActions:
                             text = (await el.text_content() or "").strip()
                             href = await el.get_attribute("href") or ""
                             if (href or text) and href not in seen_hrefs:
-                                file_path, file_name = self._extract_file_info(text, href)
-                                downloads.append(DownloadLinkInfo(
-                                    index=idx, text=text, href=href,
-                                    file_path=file_path,
-                                    file_name=file_name,
-                                    source="sniff_panel",
-                                    message_index=-1,
-                                ))
+                                file_path, file_name = self._extract_file_info(
+                                    text, href
+                                )
+                                downloads.append(
+                                    DownloadLinkInfo(
+                                        index=idx,
+                                        text=text,
+                                        href=href,
+                                        file_path=file_path,
+                                        file_name=file_name,
+                                        source="sniff_panel",
+                                        message_index=-1,
+                                    )
+                                )
                                 if href:
                                     seen_hrefs.add(href)
                                 idx += 1
@@ -1120,13 +1190,26 @@ class BrowserActions:
                     scan_start = 0 if scan_all else (total_count - 1)
                     for msg_idx in range(scan_start, total_count):
                         msg_el = all_responses.nth(msg_idx)
-                        all_links = msg_el.locator('a[href]')
+                        all_links = msg_el.locator("a[href]")
                         link_count = await all_links.count()
 
                         file_extensions = (
-                            '.py', '.md', '.pdf', '.txt', '.csv', '.json',
-                            '.zip', '.tar', '.gz', '.docx', '.xlsx', '.pptx',
-                            '.sh', '.sql', '.ipynb', '.r',
+                            ".py",
+                            ".md",
+                            ".pdf",
+                            ".txt",
+                            ".csv",
+                            ".json",
+                            ".zip",
+                            ".tar",
+                            ".gz",
+                            ".docx",
+                            ".xlsx",
+                            ".pptx",
+                            ".sh",
+                            ".sql",
+                            ".ipynb",
+                            ".r",
                         )
 
                         for i in range(link_count):
@@ -1137,22 +1220,30 @@ class BrowserActions:
                                     continue
 
                                 # 去掉查询参数和锚点后检查扩展名
-                                href_clean = href.lower().split('?')[0].split('#')[0]
-                                if not any(href_clean.endswith(ext) for ext in file_extensions):
+                                href_clean = href.lower().split("?")[0].split("#")[0]
+                                if not any(
+                                    href_clean.endswith(ext) for ext in file_extensions
+                                ):
                                     continue
 
                                 if not await el.is_visible():
                                     continue
 
                                 text = (await el.text_content() or "").strip()
-                                file_path, file_name = self._extract_file_info(text, href)
-                                downloads.append(DownloadLinkInfo(
-                                    index=idx, text=text, href=href,
-                                    file_path=file_path,
-                                    file_name=file_name,
-                                    source="reply",
-                                    message_index=msg_idx,
-                                ))
+                                file_path, file_name = self._extract_file_info(
+                                    text, href
+                                )
+                                downloads.append(
+                                    DownloadLinkInfo(
+                                        index=idx,
+                                        text=text,
+                                        href=href,
+                                        file_path=file_path,
+                                        file_name=file_name,
+                                        source="reply",
+                                        message_index=msg_idx,
+                                    )
+                                )
                                 seen_hrefs.add(href)
                                 idx += 1
                             except Exception:
@@ -1164,13 +1255,14 @@ class BrowserActions:
                 success=True,
                 downloads=downloads,
                 message=f"Found {len(downloads)} downloadable files"
-                        + (f" (scanned all {resp_count} messages)" if scan_all else ""),
+                + (f" (scanned all {resp_count} messages)" if scan_all else ""),
             )
 
         except Exception as e:
             logger.error(f"check_downloads failed: {e}")
             return CheckDownloadsResult(
-                success=False, downloads=[],
+                success=False,
+                downloads=[],
                 message=f"Failed to check downloads: {e}",
             )
 
@@ -1195,8 +1287,8 @@ class BrowserActions:
         try:
             parsed = urlparse(href)
             qs = parse_qs(parsed.query)
-            if 'path' in qs:
-                href_decoded = qs['path'][0]  # 用 path 参数的值替代整个 href 来提取
+            if "path" in qs:
+                href_decoded = qs["path"][0]  # 用 path 参数的值替代整个 href 来提取
         except Exception:
             pass
 
@@ -1219,7 +1311,7 @@ class BrowserActions:
 
         # 如果还没有，从 text 中用正则匹配
         if not file_name:
-            match = re.search(r'[\w\-]+\.\w{1,10}', text)
+            match = re.search(r"[\w\-]+\.\w{1,10}", text)
             if match:
                 file_name = match.group()
                 if not file_path:
@@ -1232,23 +1324,24 @@ class BrowserActions:
         check_result = await self.check_downloads()
         if not check_result.success:
             return DownloadActionResult(
-                success=False, message=check_result.message,
+                success=False,
+                message=check_result.message,
             )
-        
+
         target = None
         for dl in check_result.downloads:
             if dl.index == index:
                 target = dl
                 break
-        
+
         if target is None:
             return DownloadActionResult(
                 success=False,
                 message=f"Download index {index} not found. Available: {[d.index for d in check_result.downloads]}",
             )
-        
+
         page = await self._get_page()
-        
+
         try:
             # 根据 href 或 text 重新定位元素
             if target.href:
@@ -1257,13 +1350,13 @@ class BrowserActions:
                     el = page.locator(f'button[href="{target.href}"]').first
             else:
                 el = page.locator(f'button:has-text("{target.text}")').first
-            
+
             if await el.count() == 0:
                 return DownloadActionResult(
                     success=False,
                     message=f"Download element not found for index {index}",
                 )
-            
+
             # 尝试用 expect_download 捕获下载
             try:
                 async with page.expect_download(timeout=30000) as download_info:
@@ -1273,6 +1366,7 @@ class BrowserActions:
                 # 优先用已提取的 file_name（从 URL path 参数解码），
                 # 其次用 Playwright 的 suggested_filename（可能是 UUID）
                 from urllib.parse import unquote
+
                 if target.file_name:
                     final_name = target.file_name
                 else:
@@ -1312,7 +1406,7 @@ class BrowserActions:
                 message="No files to download",
                 downloaded_count=0,
             )
-        
+
         downloaded = 0
         errors = []
         for dl in check_result.downloads:
@@ -1322,7 +1416,7 @@ class BrowserActions:
             else:
                 errors.append(f"#{dl.index}: {result.message}")
             await asyncio.sleep(1)
-        
+
         return DownloadActionResult(
             success=downloaded > 0,
             message=f"Downloaded {downloaded}/{len(check_result.downloads)} files",
@@ -1374,14 +1468,16 @@ class BrowserActions:
             success=downloaded > 0,
             message=msg,
             downloaded_count=downloaded,
-            details={"errors": errors, "skipped_invalid": invalid} if (errors or invalid) else None,
+            details={"errors": errors, "skipped_invalid": invalid}
+            if (errors or invalid)
+            else None,
         )
 
     async def refresh_page(self) -> ActionResult:
         """刷新当前页面。用于生成卡住或页面状态异常时。"""
         try:
             page = await self._get_page()
-            await page.reload(wait_until='domcontentloaded', timeout=30000)
+            await page.reload(wait_until="domcontentloaded", timeout=30000)
             await asyncio.sleep(3)
             return ActionResult(
                 success=True,
